@@ -39,6 +39,16 @@ struct RemoteFilesView: View {
     // Download export
     @State private var exportedFileURL: URL?
 
+    // Task cancellation tracking
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loadGeneration = UUID()
+
+    private static let modifiedDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        return fmt
+    }()
+
     var body: some View {
         VStack(spacing: 10) {
             // Path Bar + More Menu (Poster 3)
@@ -46,7 +56,7 @@ struct RemoteFilesView: View {
                 if currentPath != "/" {
                     Button {
                         currentPath = RemotePathHelper.parent(of: currentPath)
-                        Task { await loadDirectory() }
+                        startLoadDirectory()
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.subheadline.weight(.semibold))
@@ -90,7 +100,7 @@ struct RemoteFilesView: View {
                         Label(viewMode == .list ? "切换为图标网格视图" : "切换为列表视图", systemImage: viewMode == .list ? "square.grid.2x2" : "list.bullet")
                     }
                     Button {
-                        Task { await loadDirectory() }
+                        startLoadDirectory()
                     } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                     }
@@ -105,9 +115,35 @@ struct RemoteFilesView: View {
             .padding(.top, 4)
 
             if isLoading {
-                skeletonList
+                VStack(spacing: 10) {
+                    HStack {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在连接并加载目录...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("取消", role: .cancel) {
+                            cancelDirectoryLoad()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 16)
+                    skeletonList
+                }
             } else if let errorMessage {
-                ContentUnavailableView("无法访问文件", systemImage: "folder.badge.questionmark", description: Text(errorMessage))
+                ContentUnavailableView {
+                    Label("无法访问文件", systemImage: "folder.badge.questionmark")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button("重试") {
+                        startLoadDirectory()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             } else if items.isEmpty {
                 ContentUnavailableView("空目录", systemImage: "folder", description: Text("当前目录没有任何文件"))
             } else {
@@ -134,7 +170,15 @@ struct RemoteFilesView: View {
                 .refreshable { await loadDirectory() }
             }
         }
-        .task { await loadDirectory() }
+        .onAppear {
+            if items.isEmpty && !isLoading && errorMessage == nil {
+                startLoadDirectory()
+            }
+        }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+        }
         .alert("新建文件夹", isPresented: $isShowingNewFolderAlert) {
             TextField("文件夹名称", text: $newFolderName)
             Button("取消", role: .cancel) {}
@@ -359,9 +403,7 @@ struct RemoteFilesView: View {
     private func metadataLine(for item: RemoteFileItem) -> String {
         let typePart = item.isDirectory ? "目录" : Formatters.bytes(item.size)
         if let mod = item.modifiedAt {
-            let fmt = DateFormatter()
-            fmt.dateFormat = "yyyy-MM-dd HH:mm"
-            return "\(typePart) · \(fmt.string(from: mod))"
+            return "\(typePart) · \(Self.modifiedDateFormatter.string(from: mod))"
         }
         return typePart
     }
@@ -371,7 +413,7 @@ struct RemoteFilesView: View {
     private func handleOpen(_ item: RemoteFileItem) {
         if item.isDirectory {
             currentPath = item.path
-            Task { await loadDirectory() }
+            startLoadDirectory()
         } else if item.isImage {
             Task { await openImagePreview(item) }
         } else {
@@ -388,17 +430,50 @@ struct RemoteFilesView: View {
         return try await work(adapter, secrets)
     }
 
+    private func startLoadDirectory() {
+        loadTask?.cancel()
+        let generation = UUID()
+        loadGeneration = generation
+        loadTask = Task {
+            await loadDirectory(generation: generation)
+        }
+    }
+
+    private func cancelDirectoryLoad() {
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration = UUID()
+        isLoading = false
+        if items.isEmpty {
+            errorMessage = "已取消连接"
+        }
+    }
+
     private func loadDirectory() async {
+        loadTask?.cancel()
+        let generation = UUID()
+        loadGeneration = generation
+        await loadDirectory(generation: generation)
+    }
+
+    private func loadDirectory(generation: UUID) async {
         isLoading = true
         errorMessage = nil
         do {
-            items = try await withAdapter { adapter, secrets in
+            let loaded = try await withAdapter { adapter, secrets in
                 try await adapter.listFiles(node: node, path: currentPath, secrets: secrets)
             }
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            items = loaded
+            isLoading = false
+        } catch is CancellationError {
+            guard loadGeneration == generation else { return }
+            isLoading = false
         } catch {
+            guard loadGeneration == generation else { return }
             errorMessage = error.localizedDescription
+            isLoading = false
         }
-        isLoading = false
     }
 
     private func openTextEditor(_ item: RemoteFileItem) async {
