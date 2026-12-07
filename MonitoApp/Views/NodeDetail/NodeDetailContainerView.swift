@@ -36,6 +36,7 @@ struct NodeDetailContainerView: View {
 
     let initialNode: ServerNode
     @State private var selectedTab: NodeDetailTab = .overview
+    @State private var selectedTimeRange: MetricTimeRange = .realtime
     @State private var detailSupplement: ServerNode?
     @State private var isLoadingDetail: Bool = false
     @State private var isRefreshing: Bool = false
@@ -109,8 +110,11 @@ struct NodeDetailContainerView: View {
         .task(id: initialNode.id) {
             await loadDetail(showLoading: node.pingTasks.isEmpty, seedHistories: true)
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
                 if Task.isCancelled { break }
+                guard selectedTab == .overview, selectedTimeRange == .realtime else {
+                    continue
+                }
                 await loadDetail(showLoading: false, seedHistories: false)
             }
         }
@@ -120,6 +124,7 @@ struct NodeDetailContainerView: View {
         ZStack(alignment: .top) {
             NodeOverviewView(
                 node: node,
+                selectedRange: $selectedTimeRange,
                 isLoadingDetail: isLoadingDetail,
                 topInsetPadding: 54,
                 onRefresh: {
@@ -212,10 +217,20 @@ struct NodeDetailContainerView: View {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        if let panel = appState.panels.first(where: { $0.id == initialNode.panelId }) {
-            await appState.refreshPanel(panel)
+
+        let currentRange = selectedTimeRange
+        if currentRange == .realtime {
+            await loadDetail(showLoading: false, seedHistories: true)
+        } else {
+            let targetNode = liveNode
+            async let detailTask: Void = loadDetail(showLoading: false, seedHistories: false)
+            async let historyTask = appState.loadNodeHistory(
+                node: targetNode,
+                range: currentRange,
+                forceRefresh: true
+            )
+            _ = await (detailTask, historyTask)
         }
-        await loadDetail(showLoading: false, seedHistories: true)
     }
 
     private func loadDetail(showLoading: Bool, seedHistories: Bool) async {
@@ -223,11 +238,7 @@ struct NodeDetailContainerView: View {
         if showLoading { isLoadingDetail = true }
         defer { if showLoading { isLoadingDetail = false } }
 
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         if let fetched = try? await adapter.fetchNodeDetail(node: liveNode, secrets: secrets) {
             if seedHistories || detailSupplement == nil {
