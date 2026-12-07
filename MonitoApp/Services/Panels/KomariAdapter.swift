@@ -653,7 +653,37 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     }
 
     private func fetchRecentLoadRecords(uuid: String, secrets: PanelSecrets?) async -> [[String: Any]] {
-        // Prefer /api/records/load (full 1h DB records), then /api/recent/:uuid, /api/recent?uuid=, then RPC2 fallbacks
+        // Match Komari real-time seed order: prioritize /api/recent/:uuid (same cadence/schema as WS ticks),
+        // then /api/recent?uuid= and RPC2 common:getNodeRecentStatus; only fall back to coarse /api/records/load.
+        if let url = try? makeURL("/api/recent/\(uuid)"),
+           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            if let arr = json as? [[String: Any]], !arr.isEmpty {
+                return arr
+            }
+            if let root = json as? [String: Any],
+               let arr = (root["data"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]), !arr.isEmpty {
+                return arr
+            }
+        }
+        if let url = try? makeURL("/api/recent", query: [URLQueryItem(name: "uuid", value: uuid)]),
+           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            if let arr = json as? [[String: Any]], !arr.isEmpty {
+                return arr
+            }
+            if let root = json as? [String: Any],
+               let arr = (root["data"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]), !arr.isEmpty {
+                return arr
+            }
+        }
+        if let res = try? await callRPC2(method: "common:getNodeRecentStatus", params: ["uuid": uuid], secrets: secrets) {
+            if let arr = res as? [[String: Any]], !arr.isEmpty { return arr }
+            if let dict = res as? [String: Any],
+               let arr = (dict["data"] as? [[String: Any]]) ?? (dict["records"] as? [[String: Any]]) ?? (dict[uuid] as? [[String: Any]]) ?? (dict["list"] as? [[String: Any]]), !arr.isEmpty {
+                return arr
+            }
+        }
         if let url = try? makeURL("/api/records/load", query: [
             URLQueryItem(name: "uuid", value: uuid),
             URLQueryItem(name: "hours", value: "1")
@@ -662,25 +692,6 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let dataDict = root["data"] as? [String: Any]
             if let arr = (dataDict?["records"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]) ?? (root["data"] as? [[String: Any]]), !arr.isEmpty {
-                return arr
-            }
-        }
-        if let url = try? makeURL("/api/recent/\(uuid)"),
-           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let arr = (root["data"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]), !arr.isEmpty {
-            return arr
-        }
-        if let url = try? makeURL("/api/recent", query: [URLQueryItem(name: "uuid", value: uuid)]),
-           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let arr = (root["data"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]), !arr.isEmpty {
-            return arr
-        }
-        if let res = try? await callRPC2(method: "common:getNodeRecentStatus", params: ["uuid": uuid], secrets: secrets) {
-            if let arr = res as? [[String: Any]], !arr.isEmpty { return arr }
-            if let dict = res as? [String: Any],
-               let arr = (dict["data"] as? [[String: Any]]) ?? (dict["records"] as? [[String: Any]]) ?? (dict[uuid] as? [[String: Any]]) ?? (dict["list"] as? [[String: Any]]), !arr.isEmpty {
                 return arr
             }
         }
@@ -1605,7 +1616,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             gpuAveragePercent: (statusDict["gpu"] as? NSNumber)?.doubleValue,
             gpus: [],
             latencyMs: initialLatency,
-            updatedAt: Self.parseISO8601(statusDict["time"] as? String ?? "") ?? Date()
+            updatedAt: Self.parseReportTimestamp(from: statusDict) ?? Date()
         )
 
         let billing = Self.parseBillingConfig(from: clientDict)
@@ -1645,7 +1656,17 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         )
     }
 
+    public static let realtimeHistoryLimit = 90
+
     private func mergeWSReport(_ report: [String: Any], into existing: ServerNode) -> ServerNode {
+        Self.mergeWSReport(report, into: existing, maxCount: Self.realtimeHistoryLimit)
+    }
+
+    static func mergeWSReport(
+        _ report: [String: Any],
+        into existing: ServerNode,
+        maxCount: Int = realtimeHistoryLimit
+    ) -> ServerNode {
         var node = existing
         let cpu = (report["cpu"] as? [String: Any])?["usage"] as? NSNumber
         let ram = report["ram"] as? [String: Any]
@@ -1656,9 +1677,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         let conn = report["connections"] as? [String: Any]
         let gpu = report["gpu"] as? [String: Any]
 
-        let now = Date()
-        let lastTs = node.netHistory.last?.timestamp ?? .distantPast
-        let sampleTime = now > lastTs ? now : lastTs.addingTimeInterval(2.5)
+        let sampleTime = Self.parseReportTimestamp(from: report) ?? Date()
         if let cpuVal = cpu?.doubleValue ?? (report["cpu"] as? NSNumber)?.doubleValue { node.metrics.cpuPercent = cpuVal }
         if let rUsed = (ram?["used"] as? NSNumber)?.int64Value ?? (report["ram"] as? NSNumber)?.int64Value { node.metrics.ramUsedBytes = rUsed }
         if let rTot = (ram?["total"] as? NSNumber)?.int64Value ?? (report["ram_total"] as? NSNumber)?.int64Value, rTot > 0 { node.metrics.ramTotalBytes = rTot }
@@ -1697,10 +1716,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         }
         node.metrics.updatedAt = sampleTime
 
-        appendHistory(&node.cpuHistory, sample: MetricSample(timestamp: sampleTime, value: node.metrics.cpuPercent))
-        appendHistory(&node.ramHistory, sample: MetricSample(timestamp: sampleTime, value: node.metrics.ramPercent, secondaryValue: node.metrics.swapPercent))
-        appendHistory(&node.netHistory, sample: MetricSample(timestamp: sampleTime, value: Double(node.metrics.netDownBps), secondaryValue: Double(node.metrics.netUpBps)))
-        appendHistory(&node.connHistory, sample: MetricSample(timestamp: sampleTime, value: Double(node.metrics.tcpConnections), secondaryValue: Double(node.metrics.udpConnections), tertiaryValue: Double(node.metrics.processCount)))
+        Self.appendHistory(&node.cpuHistory, sample: MetricSample(timestamp: sampleTime, value: node.metrics.cpuPercent), maxCount: maxCount)
+        Self.appendHistory(&node.ramHistory, sample: MetricSample(timestamp: sampleTime, value: node.metrics.ramPercent, secondaryValue: node.metrics.swapPercent), maxCount: maxCount)
+        Self.appendHistory(&node.netHistory, sample: MetricSample(timestamp: sampleTime, value: Double(node.metrics.netDownBps), secondaryValue: Double(node.metrics.netUpBps)), maxCount: maxCount)
+        Self.appendHistory(&node.connHistory, sample: MetricSample(timestamp: sampleTime, value: Double(node.metrics.tcpConnections), secondaryValue: Double(node.metrics.udpConnections), tertiaryValue: Double(node.metrics.processCount)), maxCount: maxCount)
         return node
     }
 
@@ -1712,7 +1731,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         var connSamples: [MetricSample] = []
 
         for r in records {
-            let ts = Self.parseISO8601((r["time"] as? String) ?? (r["updated_at"] as? String) ?? (r["created_at"] as? String) ?? "") ?? Date()
+            let ts = Self.parseReportTimestamp(from: r) ?? Date()
 
             let cpu: Double
             if let cpuDict = r["cpu"] as? [String: Any] {
@@ -1769,19 +1788,52 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             connSamples.append(MetricSample(timestamp: ts, value: tcp, secondaryValue: udp, tertiaryValue: proc))
         }
 
-        cpuSamples.sort { $0.timestamp < $1.timestamp }
-        ramSamples.sort { $0.timestamp < $1.timestamp }
-        netSamples.sort { $0.timestamp < $1.timestamp }
-        connSamples.sort { $0.timestamp < $1.timestamp }
-
-        if !cpuSamples.isEmpty { updated.cpuHistory = Array(cpuSamples.suffix(90)) }
-        if !ramSamples.isEmpty { updated.ramHistory = Array(ramSamples.suffix(90)) }
-        if !netSamples.isEmpty { updated.netHistory = Array(netSamples.suffix(90)) }
-        if !connSamples.isEmpty { updated.connHistory = Array(connSamples.suffix(90)) }
+        if !cpuSamples.isEmpty { updated.cpuHistory = Self.deduplicatedSortedFIFO(cpuSamples, maxCount: Self.realtimeHistoryLimit) }
+        if !ramSamples.isEmpty { updated.ramHistory = Self.deduplicatedSortedFIFO(ramSamples, maxCount: Self.realtimeHistoryLimit) }
+        if !netSamples.isEmpty { updated.netHistory = Self.deduplicatedSortedFIFO(netSamples, maxCount: Self.realtimeHistoryLimit) }
+        if !connSamples.isEmpty { updated.connHistory = Self.deduplicatedSortedFIFO(connSamples, maxCount: Self.realtimeHistoryLimit) }
         return updated
     }
 
-    private func appendHistory(_ array: inout [MetricSample], sample: MetricSample, maxCount: Int = 90) {
+    static func parseReportTimestamp(from dict: [String: Any]) -> Date? {
+        for key in ["updated_at", "time", "created_at"] {
+            if let str = dict[key] as? String, let parsed = Self.parseISO8601(str) {
+                return parsed
+            }
+            if let num = dict[key] as? NSNumber {
+                let raw = num.doubleValue
+                if raw > 1_000_000_000_000 {
+                    return Date(timeIntervalSince1970: raw / 1000.0)
+                } else if raw > 1_000_000_000 {
+                    return Date(timeIntervalSince1970: raw)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func deduplicatedSortedFIFO(_ samples: [MetricSample], maxCount: Int = realtimeHistoryLimit) -> [MetricSample] {
+        let sorted = samples.sorted { $0.timestamp < $1.timestamp }
+        var deduped: [MetricSample] = []
+        deduped.reserveCapacity(min(sorted.count, maxCount))
+        for sample in sorted {
+            if let last = deduped.last, last.timestamp == sample.timestamp {
+                deduped[deduped.count - 1] = sample
+            } else {
+                deduped.append(sample)
+            }
+        }
+        return Array(deduped.suffix(maxCount))
+    }
+
+    static func appendHistory(
+        _ array: inout [MetricSample],
+        sample: MetricSample,
+        maxCount: Int = realtimeHistoryLimit
+    ) {
+        if let last = array.last, sample.timestamp <= last.timestamp {
+            return
+        }
         array.append(sample)
         if array.count > maxCount {
             array.removeFirst(array.count - maxCount)
