@@ -3,6 +3,28 @@ import Foundation
 /// Built-in rich demo adapter so all Monito v1.2.4 views (including Komari-style overview,
 /// charts, Ping lines, vnStat, Docker, Processes, File Manager & Editor, Terminal, Billing)
 /// work immediately on launch even before configuring a live server.
+private final class DemoOrderStore: @unchecked Sendable {
+    static let shared = DemoOrderStore()
+    private let lock = NSLock()
+    private var weightsByPanel: [UUID: [String: Int]] = [:]
+
+    func update(panelID: UUID, weights: [String: Int]) {
+        lock.lock()
+        var current = weightsByPanel[panelID] ?? [:]
+        for (remoteID, weight) in weights where !remoteID.isEmpty {
+            current[remoteID] = weight
+        }
+        weightsByPanel[panelID] = current
+        lock.unlock()
+    }
+
+    func weights(for panelID: UUID) -> [String: Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return weightsByPanel[panelID] ?? [:]
+    }
+}
+
 public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
 
@@ -10,10 +32,29 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
         self.panel = panel
     }
 
+    public var supportsServerOrdering: Bool { true }
+
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? { secrets }
 
     public func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode] {
-        Self.makeSampleNodes(panel: panel)
+        applyCustomWeights(to: Self.makeSampleNodes(panel: panel))
+    }
+
+    public func updateNodeOrder(weightsByRemoteID: [String: Int], secrets: PanelSecrets?) async throws {
+        DemoOrderStore.shared.update(panelID: panel.id, weights: weightsByRemoteID)
+    }
+
+    private func applyCustomWeights(to nodes: [ServerNode]) -> [ServerNode] {
+        let snapshot = DemoOrderStore.shared.weights(for: panel.id)
+        guard !snapshot.isEmpty else { return NodeOrderHelper.sortByWeight(nodes) }
+        let updated = nodes.map { node -> ServerNode in
+            var copy = node
+            if let weight = snapshot[node.remoteID] {
+                copy.weight = weight
+            }
+            return copy
+        }
+        return NodeOrderHelper.sortByWeight(updated)
     }
 
     public func fetchNodeDetail(node: ServerNode, secrets: PanelSecrets?) async throws -> ServerNode {
@@ -34,7 +75,7 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
         onStateChange: @escaping @Sendable (ConnectionState) -> Void
     ) async {
         onStateChange(.connected)
-        var nodes = Self.makeSampleNodes(panel: panel)
+        var nodes = applyCustomWeights(to: Self.makeSampleNodes(panel: panel))
         onUpdate(nodes)
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -51,6 +92,7 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
                 nodes[idx].netHistory = Array((nodes[idx].netHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.netDownBps), secondaryValue: Double(nodes[idx].metrics.netUpBps))]).suffix(30))
                 nodes[idx].connHistory = Array((nodes[idx].connHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.tcpConnections), secondaryValue: Double(nodes[idx].metrics.udpConnections), tertiaryValue: Double(nodes[idx].metrics.processCount))]).suffix(30))
             }
+            nodes = applyCustomWeights(to: nodes)
             onUpdate(nodes)
         }
     }

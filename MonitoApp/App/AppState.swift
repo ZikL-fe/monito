@@ -45,8 +45,9 @@ public final class TerminalSessionContainer: ObservableObject, Identifiable {
     }
 }
 
-public enum NodeSortOption: String, CaseIterable, Identifiable {
+public enum NodeSortOption: String, CaseIterable, Identifiable, Codable, Sendable {
     case weight
+    case custom
     case name
     case cpu
     case memory
@@ -55,13 +56,31 @@ public enum NodeSortOption: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
     public var title: String {
         switch self {
-        case .weight: return "默认排序"
+        case .weight: return "默认排序 (权重)"
+        case .custom: return "自定义排序"
         case .name: return "按名称"
         case .cpu: return "按 CPU 占用"
         case .memory: return "按内存占用"
         case .expiry: return "按到期时间"
         }
     }
+
+    public var symbolName: String {
+        switch self {
+        case .weight: return "arrow.up.arrow.down.circle"
+        case .custom: return "hand.draw"
+        case .name: return "textformat.abc"
+        case .cpu: return "cpu"
+        case .memory: return "memorychip"
+        case .expiry: return "calendar.badge.clock"
+        }
+    }
+}
+
+public struct NodeOrderSyncOutcome: Sendable {
+    public let syncedPanels: [String]
+    public let localOnlyPanels: [String]
+    public let verifiedNodeCount: Int
 }
 
 @MainActor
@@ -84,10 +103,11 @@ public final class AppState: ObservableObject {
     @Published public var inbox: [InboxNotification] = []
     @Published public var webdavTargets: [WebDAVSyncTarget] = []
 
-    // Filters
+    // Filters & Sorting
     @Published public var searchText: String = ""
     @Published public var selectedGroup: String = "全部"
     @Published public var sortOption: NodeSortOption = .weight
+    @Published public var customNodeOrder: [String] = []
 
     // Terminal Sessions & Floating Pill
     @Published public var terminalSessions: [TerminalSessionContainer] = []
@@ -98,6 +118,8 @@ public final class AppState: ObservableObject {
     @Published public var pendingHostKeyChallenge: SSHHostKeyChallenge?
 
     private var streamTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeStreamTokens: [UUID: UUID] = [:]
+    private var pendingWeightOverrides: [UUID: [String: Int]] = [:]
     private var lastBackgroundedAt: Date?
     private let storageURL: URL
 
@@ -167,20 +189,276 @@ public final class AppState: ObservableObject {
                     || $0.os.lowercased().contains(q)
             }
         }
-        switch sortOption {
+        return Self.sortNodes(list, option: sortOption, customOrder: customNodeOrder)
+    }
+
+    public static func sortNodes(
+        _ nodes: [ServerNode],
+        option: NodeSortOption,
+        customOrder: [String]
+    ) -> [ServerNode] {
+        switch option {
         case .weight:
-            return list.sorted { $0.weight < $1.weight }
+            return NodeOrderHelper.sortByWeight(nodes)
+        case .custom:
+            guard !customOrder.isEmpty else {
+                return NodeOrderHelper.sortByWeight(nodes)
+            }
+            var rankByID: [String: Int] = [:]
+            for (idx, id) in customOrder.enumerated() where rankByID[id] == nil {
+                rankByID[id] = idx
+            }
+            return nodes.sorted { lhs, rhs in
+                let lRank = rankByID[lhs.id]
+                let rRank = rankByID[rhs.id]
+                switch (lRank, rRank) {
+                case let (l?, r?):
+                    if l != r { return l < r }
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    break
+                }
+                if lhs.weight != rhs.weight { return lhs.weight < rhs.weight }
+                let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+                return lhs.id < rhs.id
+            }
         case .name:
-            return list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            return nodes.sorted { lhs, rhs in
+                let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.id < rhs.id
+            }
         case .cpu:
-            return list.sorted { $0.metrics.cpuPercent > $1.metrics.cpuPercent }
+            return nodes.sorted { lhs, rhs in
+                if lhs.metrics.cpuPercent != rhs.metrics.cpuPercent {
+                    return lhs.metrics.cpuPercent > rhs.metrics.cpuPercent
+                }
+                return lhs.weight < rhs.weight
+            }
         case .memory:
-            return list.sorted { $0.metrics.ramPercent > $1.metrics.ramPercent }
+            return nodes.sorted { lhs, rhs in
+                if lhs.metrics.ramPercent != rhs.metrics.ramPercent {
+                    return lhs.metrics.ramPercent > rhs.metrics.ramPercent
+                }
+                return lhs.weight < rhs.weight
+            }
         case .expiry:
-            return list.sorted {
-                ($0.billing.remainingDays() ?? Int.max) < ($1.billing.remainingDays() ?? Int.max)
+            return nodes.sorted { lhs, rhs in
+                let lDays = lhs.billing.remainingDays() ?? Int.max
+                let rDays = rhs.billing.remainingDays() ?? Int.max
+                if lDays != rDays { return lDays < rDays }
+                return lhs.weight < rhs.weight
             }
         }
+    }
+
+    public func setSortOption(_ option: NodeSortOption) {
+        sortOption = option
+        saveToDisk()
+        publishWidgetSnapshots()
+    }
+
+    public func canSyncOrderRemotely(for panel: PanelConfig) -> Bool {
+        PanelAdapterFactory.makeAdapter(for: panel).supportsServerOrdering
+    }
+
+    public func nodesForOrdering(panelID: UUID?) -> [ServerNode] {
+        let baseNodes: [ServerNode]
+        if let panelID {
+            baseNodes = nodesByPanel[panelID] ?? []
+        } else {
+            baseNodes = visiblePanels.flatMap { nodesByPanel[$0.id] ?? [] }
+        }
+        let editorOption: NodeSortOption = sortOption == .custom ? .custom : .weight
+        return Self.sortNodes(baseNodes, option: editorOption, customOrder: customNodeOrder)
+    }
+
+    public static func mergedCustomOrder(
+        existing: [String],
+        reorderedIDs: [String],
+        scopeNodeIDs: Set<String>,
+        allCurrentIDs: [String]
+    ) -> [String] {
+        var cleanReordered: [String] = []
+        var seenReordered = Set<String>()
+        for id in reorderedIDs where !id.isEmpty && seenReordered.insert(id).inserted {
+            cleanReordered.append(id)
+        }
+
+        let baseList = existing.isEmpty ? allCurrentIDs : existing
+        var result: [String] = []
+        var inserted = Set<String>()
+        var reorderedCursor = 0
+
+        for existingID in baseList {
+            if scopeNodeIDs.contains(existingID) {
+                if reorderedCursor < cleanReordered.count {
+                    let nextID = cleanReordered[reorderedCursor]
+                    reorderedCursor += 1
+                    if inserted.insert(nextID).inserted {
+                        result.append(nextID)
+                    }
+                }
+            } else if inserted.insert(existingID).inserted {
+                result.append(existingID)
+            }
+        }
+
+        while reorderedCursor < cleanReordered.count {
+            let nextID = cleanReordered[reorderedCursor]
+            reorderedCursor += 1
+            if inserted.insert(nextID).inserted {
+                result.append(nextID)
+            }
+        }
+
+        for id in allCurrentIDs where !id.isEmpty && inserted.insert(id).inserted {
+            result.append(id)
+        }
+        return result
+    }
+
+    public func saveNodeOrder(
+        _ orderedNodes: [ServerNode],
+        scopePanelID: UUID?,
+        syncToRemote: Bool
+    ) async throws -> NodeOrderSyncOutcome {
+        guard !orderedNodes.isEmpty else {
+            return NodeOrderSyncOutcome(syncedPanels: [], localOnlyPanels: [], verifiedNodeCount: 0)
+        }
+
+        let allCurrentIDs = visiblePanels.flatMap { (nodesByPanel[$0.id] ?? []).map(\.id) }
+        var scopeIDs = Set(orderedNodes.map(\.id))
+        if let scopePanelID {
+            for node in nodesByPanel[scopePanelID] ?? [] {
+                scopeIDs.insert(node.id)
+            }
+        } else {
+            scopeIDs.formUnion(allCurrentIDs)
+        }
+
+        let nextCustomOrder = Self.mergedCustomOrder(
+            existing: customNodeOrder,
+            reorderedIDs: orderedNodes.map(\.id),
+            scopeNodeIDs: scopeIDs,
+            allCurrentIDs: allCurrentIDs
+        )
+
+        if !syncToRemote {
+            customNodeOrder = nextCustomOrder
+            sortOption = .custom
+            saveToDisk()
+            publishWidgetSnapshots()
+            return NodeOrderSyncOutcome(
+                syncedPanels: [],
+                localOnlyPanels: [],
+                verifiedNodeCount: orderedNodes.count
+            )
+        }
+
+        // Partition ordered nodes per panel while keeping relative order within each panel
+        var orderedRemoteIDsByPanel: [UUID: [String]] = [:]
+        var panelOrderSequence: [UUID] = []
+        for node in orderedNodes {
+            if orderedRemoteIDsByPanel[node.panelId] == nil {
+                panelOrderSequence.append(node.panelId)
+                orderedRemoteIDsByPanel[node.panelId] = []
+            }
+            orderedRemoteIDsByPanel[node.panelId]?.append(node.remoteID)
+        }
+
+        var syncTargets: [(panel: PanelConfig, adapter: PanelAdapter, weights: [String: Int])] = []
+        var localOnlyPanels: [String] = []
+
+        for panelID in panelOrderSequence {
+            guard let panel = panels.first(where: { $0.id == panelID }) else { continue }
+            let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+            if adapter.supportsServerOrdering,
+               let remoteIDs = orderedRemoteIDsByPanel[panelID] {
+                let weights = NodeOrderHelper.sequentialWeights(forRemoteIDs: remoteIDs)
+                if !weights.isEmpty {
+                    syncTargets.append((panel, adapter, weights))
+                }
+            } else {
+                localOnlyPanels.append(panel.name)
+            }
+        }
+
+        guard !syncTargets.isEmpty else {
+            customNodeOrder = nextCustomOrder
+            sortOption = .custom
+            saveToDisk()
+            publishWidgetSnapshots()
+            return NodeOrderSyncOutcome(
+                syncedPanels: [],
+                localOnlyPanels: localOnlyPanels,
+                verifiedNodeCount: orderedNodes.count
+            )
+        }
+
+        // Optimistically apply new weights locally and guard incoming WS updates until verified
+        var previousNodesByPanel: [UUID: [ServerNode]] = [:]
+        for target in syncTargets {
+            let pid = target.panel.id
+            previousNodesByPanel[pid] = nodesByPanel[pid] ?? []
+            pendingWeightOverrides[pid] = target.weights
+            if var list = nodesByPanel[pid] {
+                for idx in list.indices {
+                    if let newWeight = target.weights[list[idx].remoteID] {
+                        list[idx].weight = newWeight
+                    }
+                }
+                nodesByPanel[pid] = NodeOrderHelper.sortByWeight(list)
+            }
+        }
+
+        var syncedPanels: [String] = []
+        var syncedPanelIDs = Set<UUID>()
+        do {
+            for target in syncTargets {
+                let pid = target.panel.id
+                let secrets = await KeychainStore.shared.loadSecrets(for: pid)
+                try await target.adapter.updateNodeOrder(weightsByRemoteID: target.weights, secrets: secrets)
+                syncedPanelIDs.insert(pid)
+                syncedPanels.append(target.panel.name)
+
+                // Refresh verification from panel server without failing an already-committed reorder
+                if let verifiedNodes = try? await target.adapter.fetchNodes(secrets: secrets), !verifiedNodes.isEmpty {
+                    pendingWeightOverrides.removeValue(forKey: pid)
+                    nodesByPanel[pid] = mergeIncomingNodes(verifiedNodes, into: pid)
+                    initialTelemetryPanelIDs.insert(pid)
+                    connectionStates[pid] = .connected
+                } else {
+                    pendingWeightOverrides.removeValue(forKey: pid)
+                }
+                restartStream(for: pid)
+            }
+        } catch {
+            // Roll back optimistic weights only for panels whose remote order did not commit
+            for (pid, previousList) in previousNodesByPanel where !syncedPanelIDs.contains(pid) {
+                pendingWeightOverrides.removeValue(forKey: pid)
+                nodesByPanel[pid] = previousList
+            }
+            throw error
+        }
+
+        customNodeOrder = nextCustomOrder
+        if scopePanelID == nil && (visiblePanels.count > 1 || !localOnlyPanels.isEmpty) {
+            sortOption = .custom
+        } else {
+            sortOption = .weight
+        }
+        saveToDisk()
+        publishWidgetSnapshots()
+        return NodeOrderSyncOutcome(
+            syncedPanels: syncedPanels,
+            localOnlyPanels: localOnlyPanels,
+            verifiedNodeCount: orderedNodes.count
+        )
     }
 
     public var totalDownloadBps: Int64 {
@@ -349,9 +627,13 @@ public final class AppState: ObservableObject {
 
     private func mergeIncomingNodes(_ incoming: [ServerNode], into panelID: UUID) -> [ServerNode] {
         let existingByID = Dictionary(uniqueKeysWithValues: (nodesByPanel[panelID] ?? []).map { ($0.id, $0) })
+        let activeWeightOverrides = pendingWeightOverrides[panelID]
         return incoming.map { newNode in
-            guard let prev = existingByID[newNode.id] else { return newNode }
             var merged = newNode
+            if let overrideWeight = activeWeightOverrides?[merged.remoteID] {
+                merged.weight = overrideWeight
+            }
+            guard let prev = existingByID[newNode.id] else { return merged }
 
             // Preserve or grow metric histories when polling/refreshing replaces snapshots
             if merged.cpuHistory.isEmpty {
@@ -424,6 +706,7 @@ public final class AppState: ObservableObject {
     public func reconnectAllStreams() {
         let visibleIDs = Set(visiblePanels.map(\.id))
         for (panelID, task) in streamTasks where !visibleIDs.contains(panelID) {
+            activeStreamTokens.removeValue(forKey: panelID)
             task.cancel()
             streamTasks.removeValue(forKey: panelID)
         }
@@ -461,6 +744,7 @@ public final class AppState: ObservableObject {
     }
 
     public func restartStream(for panelID: UUID) {
+        activeStreamTokens.removeValue(forKey: panelID)
         streamTasks[panelID]?.cancel()
         streamTasks.removeValue(forKey: panelID)
         if let panel = panels.first(where: { $0.id == panelID && $0.isEnabled }) {
@@ -502,6 +786,8 @@ public final class AppState: ObservableObject {
     }
 
     private func startStream(for panel: PanelConfig) {
+        let streamToken = UUID()
+        activeStreamTokens[panel.id] = streamToken
         streamTasks[panel.id]?.cancel()
         let task = Task { [weak self] in
             guard let self else { return }
@@ -515,7 +801,9 @@ public final class AppState: ObservableObject {
             } catch let err as PanelAdapterError {
                 switch err {
                 case .sessionExpired(let msg), .authenticationRequired(let msg):
-                    self.connectionStates[panel.id] = .expired(msg)
+                    if self.activeStreamTokens[panel.id] == streamToken {
+                        self.connectionStates[panel.id] = .expired(msg)
+                    }
                     return
                 default:
                     break
@@ -523,11 +811,12 @@ public final class AppState: ObservableObject {
             } catch {
                 // Transient error during initial auth — let stream loop retry with backoff
             }
+            guard !Task.isCancelled, self.activeStreamTokens[panel.id] == streamToken else { return }
             await adapter.streamRealtimeUpdates(
                 secrets: secrets,
                 onUpdate: { [weak self] nodes in
                     Task { @MainActor in
-                        guard let self else { return }
+                        guard let self, self.activeStreamTokens[panel.id] == streamToken else { return }
                         self.nodesByPanel[panel.id] = self.mergeIncomingNodes(nodes, into: panel.id)
                         self.initialTelemetryPanelIDs.insert(panel.id)
                         self.publishWidgetSnapshots()
@@ -543,7 +832,8 @@ public final class AppState: ObservableObject {
                 },
                 onStateChange: { [weak self] state in
                     Task { @MainActor in
-                        self?.connectionStates[panel.id] = state
+                        guard let self, self.activeStreamTokens[panel.id] == streamToken else { return }
+                        self.connectionStates[panel.id] = state
                     }
                 }
             )
@@ -568,6 +858,8 @@ public final class AppState: ObservableObject {
     }
 
     public func deletePanel(_ panelID: UUID) {
+        activeStreamTokens.removeValue(forKey: panelID)
+        pendingWeightOverrides.removeValue(forKey: panelID)
         streamTasks[panelID]?.cancel()
         streamTasks.removeValue(forKey: panelID)
         PanelCookieJarRegistry.shared.reset(for: panelID)
@@ -575,6 +867,7 @@ public final class AppState: ObservableObject {
         nodesByPanel.removeValue(forKey: panelID)
         connectionStates.removeValue(forKey: panelID)
         initialTelemetryPanelIDs.remove(panelID)
+        customNodeOrder.removeAll { $0.hasPrefix("\(panelID.uuidString):") }
         if selectedPanelID == panelID { selectedPanelID = nil }
         Task { await KeychainStore.shared.deleteSecrets(for: panelID) }
         saveToDisk()
@@ -599,6 +892,13 @@ public final class AppState: ObservableObject {
     // MARK: - Terminal Session Management
 
     public func openOrFocusTerminal(for node: ServerNode, cols: Int = 80, rows: Int = 24) async throws -> TerminalSessionContainer {
+        terminalSessions.removeAll {
+            guard $0.node.id == node.id else { return false }
+            switch $0.state {
+            case .closed, .failed: return true
+            default: return false
+            }
+        }
         if let existing = terminalSessions.first(where: { $0.node.id == node.id }) {
             activeTerminalSessionID = existing.id
             if case .suspended(let rid) = existing.state {
@@ -618,9 +918,19 @@ public final class AppState: ObservableObject {
         let container = TerminalSessionContainer(node: node, panel: panel, transport: transport)
         terminalSessions.append(container)
         activeTerminalSessionID = container.id
-        try await transport.connect(cols: cols, rows: rows)
-        updateLiveActivity()
-        return container
+        do {
+            try await transport.connect(cols: cols, rows: rows)
+            updateLiveActivity()
+            return container
+        } catch {
+            terminalSessions.removeAll { $0.id == container.id }
+            if activeTerminalSessionID == container.id {
+                activeTerminalSessionID = terminalSessions.first?.id
+            }
+            updateLiveActivity()
+            await transport.disconnect()
+            throw error
+        }
     }
 
     public func suspendTerminal(id: String) async {
@@ -631,15 +941,14 @@ public final class AppState: ObservableObject {
     }
 
     public func closeTerminal(id: String) async {
-        if let idx = terminalSessions.firstIndex(where: { $0.id == id }) {
-            let session = terminalSessions[idx]
-            await session.transport.disconnect()
-            terminalSessions.remove(at: idx)
-        }
+        guard let idx = terminalSessions.firstIndex(where: { $0.id == id }) else { return }
+        let session = terminalSessions[idx]
+        terminalSessions.remove(at: idx)
         if activeTerminalSessionID == id {
             activeTerminalSessionID = terminalSessions.first?.id
         }
         updateLiveActivity()
+        await session.transport.disconnect()
     }
 
     private func updateLiveActivity() {
@@ -775,7 +1084,8 @@ public final class AppState: ObservableObject {
     // MARK: - Widget Publishing
 
     public func publishWidgetSnapshots() {
-        let snapshots = allNodes.prefix(12).map { node in
+        let sortedForWidgets = Self.sortNodes(allNodes, option: sortOption, customOrder: customNodeOrder)
+        let snapshots = sortedForWidgets.prefix(12).map { node in
             WidgetNodeSnapshot(
                 id: node.id,
                 panelId: node.panelId,
@@ -823,6 +1133,8 @@ public final class AppState: ObservableObject {
         var snippets: [TerminalSnippet]
         var inbox: [InboxNotification]
         var webdavTargets: [WebDAVSyncTarget]
+        var sortOption: NodeSortOption?
+        var customNodeOrder: [String]?
     }
 
     public func saveToDisk() {
@@ -831,7 +1143,9 @@ public final class AppState: ObservableObject {
             appearance: appearance,
             snippets: snippets,
             inbox: inbox,
-            webdavTargets: webdavTargets
+            webdavTargets: webdavTargets,
+            sortOption: sortOption,
+            customNodeOrder: customNodeOrder
         )
         if let data = try? JSONEncoder.prettyISO8601.encode(snap) {
             try? data.write(to: storageURL, options: .atomic)
@@ -848,6 +1162,10 @@ public final class AppState: ObservableObject {
         self.snippets = snap.snippets.isEmpty ? TerminalSnippet.defaults : snap.snippets
         self.inbox = snap.inbox
         self.webdavTargets = snap.webdavTargets
+        if let savedSort = snap.sortOption {
+            self.sortOption = savedSort
+        }
+        self.customNodeOrder = snap.customNodeOrder ?? []
         syncNetworkSettings()
     }
 }

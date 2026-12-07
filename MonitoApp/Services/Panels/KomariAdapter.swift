@@ -8,6 +8,7 @@ import Foundation
 /// - Files: RPC2 `admin:fileList`, `admin:fileMkdir`, `admin:fileDelete`, `admin:fileMove` + `/api/admin/client/:uuid/file/{download,upload}`
 /// - Exec: `POST /api/admin/task/exec` + `GET /api/admin/task/:task_id/result/:uuid` (powers Docker, Processes, vnStat)
 /// - Config Edit: `POST /api/admin/client/:uuid/edit`
+/// - Server Ordering: `POST /api/admin/client/order` (and RPC2 `admin:orderClients`)
 public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
@@ -343,10 +344,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 }
             }
 
-            return results.sorted {
-                if $0.weight != $1.weight { return $0.weight < $1.weight }
-                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-            }
+            return NodeOrderHelper.sortByWeight(results)
         }
     }
 
@@ -1165,6 +1163,66 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         }
     }
 
+    // MARK: - Server Ordering
+
+    public var supportsServerOrdering: Bool {
+        switch panel.authMode {
+        case .credentials, .apiKey:
+            return true
+        case .guest, .privateKey, .githubOrEmergency:
+            return false
+        }
+    }
+
+    public static func buildClientOrderPayload(orderedRemoteIDs: [String]) -> [String: Int] {
+        NodeOrderHelper.sequentialWeights(forRemoteIDs: orderedRemoteIDs)
+    }
+
+    /// Updates Komari client `weight` values via `POST /api/admin/client/order` (`map[string]int`),
+    /// falling back to JSON-RPC2 `admin:orderClients`. Komari sorts ascending by `weight` (smaller first).
+    public func updateNodeOrder(weightsByRemoteID: [String: Int], secrets: PanelSecrets?) async throws {
+        var sanitized: [String: Int] = [:]
+        for (rawID, weight) in weightsByRemoteID {
+            let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                sanitized[trimmed] = weight
+            }
+        }
+        guard !sanitized.isEmpty else { return }
+
+        guard supportsServerOrdering else {
+            throw PanelAdapterError.authenticationRequired("同步排序到 Komari 需要配置管理员账号密码或 API Key")
+        }
+
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            let body = try JSONSerialization.data(withJSONObject: sanitized)
+            let url = try makeURL("/api/admin/client/order")
+            do {
+                let (data, _) = try await http.request(
+                    url: url,
+                    method: "POST",
+                    body: body,
+                    secrets: activeSecrets,
+                    extraCookies: extraCookies
+                )
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let status = json["status"] as? String,
+                   status.lowercased() == "error" {
+                    let msg = (json["message"] as? String) ?? "Komari 保存节点排序失败"
+                    throw PanelAdapterError.serverError(msg)
+                }
+            } catch let err as PanelAdapterError {
+                switch err {
+                case .sessionExpired, .authenticationRequired:
+                    throw err
+                default:
+                    let rpcParams: [String: Any] = sanitized.mapValues { $0 as Any }
+                    _ = try await callRPC2(method: "admin:orderClients", params: rpcParams, secrets: activeSecrets)
+                }
+            }
+        }
+    }
+
     // MARK: - Interactive Terminal WebSocket
 
     public func createTerminalSession(node: ServerNode, reattachID: String?, secrets: PanelSecrets?) async throws -> TerminalTransportSession {
@@ -1563,7 +1621,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             region: (clientDict["region"] as? String) ?? "US",
             group: (clientDict["group"] as? String) ?? "",
             tags: tags,
-            weight: (clientDict["weight"] as? Int) ?? 0,
+            weight: Self.parseInt(clientDict["weight"]) ?? 0,
             isOnline: isOnline,
             isHidden: (clientDict["hidden"] as? Bool) ?? false,
             cpuName: (clientDict["cpu_name"] as? String) ?? "Unknown CPU",
