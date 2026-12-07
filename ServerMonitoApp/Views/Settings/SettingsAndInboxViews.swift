@@ -19,6 +19,7 @@ struct SettingsView: View {
             } else {
                 NavigationStack {
                     settingsBody
+                        .enableInteractivePopGesture()
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("完成") {
@@ -913,6 +914,7 @@ struct AdvancedSettingsView: View {
         }
         .background(Color.serverMonitoCanvasBackground.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopGesture()
         .onChange(of: appState.appearance.enableExpiryReminders) { _, enabled in
             appState.saveToDisk()
             if enabled {

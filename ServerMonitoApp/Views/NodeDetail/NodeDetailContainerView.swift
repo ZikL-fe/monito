@@ -106,7 +106,8 @@ struct NodeDetailContainerView: View {
             .tag(NodeDetailTab.config)
         }
         .navigationBarBackButtonHidden(true)
-        .navigationBarHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .enableInteractivePopGesture()
         .task(id: initialNode.id) {
             await loadDetail(showLoading: node.pingTasks.isEmpty, seedHistories: true)
             while !Task.isCancelled {
@@ -179,34 +180,8 @@ struct NodeDetailContainerView: View {
 
             Spacer(minLength: 8)
 
-            if selectedTab == .overview {
-                Button {
-                    Task { await refreshAllDetail() }
-                } label: {
-                    ZStack {
-                        if isRefreshing {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Circle()
-                                .fill(node.isOnline ? Color(hex: "#16A34A") : Color(hex: "#EF4444"))
-                                .frame(width: 6, height: 6)
-                                .offset(x: 11, y: -11)
-                        }
-                    }
-                    .frame(width: 40, height: 40)
-                    .serverMonitoGlassCircle()
-                }
-                .buttonStyle(.plain)
-                .disabled(isRefreshing)
-                .fixedSize()
-            } else {
-                Color.clear
-                    .frame(width: 40, height: 40)
-            }
+            Color.clear
+                .frame(width: 40, height: 40)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)

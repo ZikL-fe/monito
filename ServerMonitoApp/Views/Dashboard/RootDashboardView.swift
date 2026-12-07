@@ -43,6 +43,7 @@ struct RootDashboardView: View {
                     .tag(DashboardRootTab.settings)
             }
             .toolbar(.hidden, for: .navigationBar)
+            .enableInteractivePopGesture()
             .navigationDestination(item: $selectedNode) { node in
                 NodeDetailContainerView(initialNode: node)
             }
