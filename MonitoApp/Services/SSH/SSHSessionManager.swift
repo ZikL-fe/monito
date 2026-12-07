@@ -719,6 +719,7 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
     private var clientToken: UUID?
     private var writer: TTYStdinWriter?
     private var connectTask: Task<SSHClient, Error>?
+    private var connectTaskToken: UUID?
     private var runTask: Task<Void, Never>?
     private var pendingCols: Int = 80
     private var pendingRows: Int = 24
@@ -767,6 +768,7 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
         lock.lock()
         let ct = connectTask
         connectTask = nil
+        connectTaskToken = nil
         let rt = runTask
         runTask = nil
         let c = client
@@ -814,8 +816,8 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
         enum ConnectAction {
             case rejectedClosed
             case reattach(TTYStdinWriter?, Int, Int)
-            case joinExisting(Task<SSHClient, Error>)
-            case startNew(Task<SSHClient, Error>)
+            case joinExisting(Task<SSHClient, Error>, UUID?)
+            case startNew(Task<SSHClient, Error>, UUID)
         }
 
         let panelCopy = panel
@@ -835,19 +837,22 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
                 return .reattach(writer, pendingCols, pendingRows)
             }
             if phase == .connecting, let existingTask = connectTask {
-                return .joinExisting(existingTask)
+                return .joinExisting(existingTask, connectTaskToken)
             }
 
             phase = .connecting
             didEmitClosed = false
+            let token = UUID()
             let newTask = Task<SSHClient, Error> {
                 try await SSHConnectionHelper.connect(panel: panelCopy, secrets: secretsCopy)
             }
             connectTask = newTask
-            return .startNew(newTask)
+            connectTaskToken = token
+            return .startNew(newTask, token)
         }()
 
         let activeConnectTask: Task<SSHClient, Error>
+        let activeConnectToken: UUID?
         switch action {
         case .rejectedClosed:
             throw CancellationError()
@@ -862,10 +867,12 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
                 )
             }
             return
-        case .joinExisting(let existingTask):
+        case .joinExisting(let existingTask, let existingToken):
             activeConnectTask = existingTask
-        case .startNew(let newTask):
+            activeConnectToken = existingToken
+        case .startNew(let newTask, let newToken):
             activeConnectTask = newTask
+            activeConnectToken = newToken
             emitState(.connecting)
         }
 
@@ -877,21 +884,22 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
                 activeConnectTask.cancel()
             }
         } catch {
-            var shouldEmitFailed = false
-            var shouldEmitCancelled = false
-            lock.lock()
-            if connectTask === activeConnectTask {
-                connectTask = nil
-            }
-            let cancelled = (phase == .closed || isDisconnecting || error is CancellationError || Task.isCancelled)
-            if cancelled {
-                phase = .closed
-                shouldEmitCancelled = !didEmitClosed
-            } else {
-                phase = .failed
-                shouldEmitFailed = true
-            }
-            lock.unlock()
+            let (shouldEmitFailed, shouldEmitCancelled): (Bool, Bool) = {
+                lock.lock()
+                defer { lock.unlock() }
+                if connectTaskToken == activeConnectToken {
+                    connectTask = nil
+                    connectTaskToken = nil
+                }
+                let cancelled = (phase == .closed || isDisconnecting || error is CancellationError || Task.isCancelled)
+                if cancelled {
+                    phase = .closed
+                    return (false, !didEmitClosed)
+                } else {
+                    phase = .failed
+                    return (true, false)
+                }
+            }()
 
             if shouldEmitCancelled {
                 emitClosedOnce(reason: "已取消")
@@ -901,30 +909,31 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
             throw error
         }
 
-        var abortedClient: SSHClient?
-        var shouldThrowCancelled = false
-        lock.lock()
-        if connectTask === activeConnectTask {
-            connectTask = nil
-        }
-        if phase == .closed || isDisconnecting || Task.isCancelled {
-            phase = .closed
-            abortedClient = sshClient
-            shouldThrowCancelled = true
-        } else if self.client == nil {
-            let token = UUID()
-            self.client = sshClient
-            self.clientToken = token
-            let newRunTask = Task { [weak self] in
-                guard let self else { return }
-                await self.runTTYLoop(sshClient: sshClient, token: token)
+        let (abortedClient, shouldThrowCancelled): (SSHClient?, Bool) = {
+            lock.lock()
+            defer { lock.unlock() }
+            if connectTaskToken == activeConnectToken {
+                connectTask = nil
+                connectTaskToken = nil
             }
-            self.runTask = newRunTask
-        } else {
-            // Another concurrent joiner already installed the client
-            abortedClient = sshClient
-        }
-        lock.unlock()
+            if phase == .closed || isDisconnecting || Task.isCancelled {
+                phase = .closed
+                return (sshClient, true)
+            } else if self.client == nil {
+                let token = UUID()
+                self.client = sshClient
+                self.clientToken = token
+                let newRunTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.runTTYLoop(sshClient: sshClient, token: token)
+                }
+                self.runTask = newRunTask
+                return (nil, false)
+            } else {
+                // Another concurrent joiner already installed the client
+                return (sshClient, false)
+            }
+        }()
 
         if let abortedClient {
             Task.detached(priority: .utility) {
@@ -1078,6 +1087,7 @@ public final class SSHTerminalSession: TerminalTransportSession, @unchecked Send
             isDisconnecting = true
             let ct = connectTask
             connectTask = nil
+            connectTaskToken = nil
             let rt = runTask
             runTask = nil
             let c = client
