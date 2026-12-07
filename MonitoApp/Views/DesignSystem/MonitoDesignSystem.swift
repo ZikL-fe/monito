@@ -297,16 +297,14 @@ public struct FlagBadge: View {
     public let style: FlagStyle
     public var size: CGFloat = 28
 
+    public init(region: String, style: FlagStyle = .square, size: CGFloat = 28) {
+        self.region = region
+        self.style = style
+        self.size = size
+    }
+
     public var body: some View {
-        let emoji = Formatters.flagEmoji(for: region)
-        let width = style == .square ? size * 1.22 : size
-        let height = style == .square ? size * 0.86 : size
-        Text(emoji)
-            .font(.system(size: size * (style == .square ? 0.78 : 0.72)))
-            .frame(width: width, height: height)
-            .background(Color.primary.opacity(0.06))
-            .clipShape(style == .circle ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 5, style: .continuous)))
-            .fixedSize()
+        RealFlagIconView(region: region, style: style, size: size)
     }
 }
 
@@ -364,27 +362,16 @@ public struct RingGaugeView: View {
 
 public struct OSDistroBadge: View {
     public let osName: String
+    public var osKind: NodeOSKind? = nil
+    public var size: CGFloat = 18
+
+    public init(osName: String, osKind: NodeOSKind? = nil, size: CGFloat = 18) {
+        self.osName = osName
+        self.osKind = osKind
+        self.size = size
+    }
 
     public var body: some View {
-        Image(systemName: iconName)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(iconColor)
-    }
-
-    private var iconName: String {
-        let lower = osName.lowercased()
-        if lower.contains("win") { return "window.ceiling" }
-        if lower.contains("mac") || lower.contains("darwin") { return "apple.logo" }
-        if lower.contains("debian") { return "hurricane" }
-        if lower.contains("ubuntu") { return "circle.dotted.circle" }
-        return "server.rack"
-    }
-
-    private var iconColor: Color {
-        let lower = osName.lowercased()
-        if lower.contains("debian") { return Color(hex: "#D70A53") }
-        if lower.contains("ubuntu") { return Color(hex: "#E95420") }
-        if lower.contains("win") { return Color(hex: "#0EA5E9") }
-        return .blue
+        RealOSIconView(osName: osName, osKind: osKind, size: size)
     }
 }
