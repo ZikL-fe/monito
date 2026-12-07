@@ -7,11 +7,13 @@ struct NodeOverviewView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let node: ServerNode
+    @Binding var selectedRange: MetricTimeRange
     var isLoadingDetail: Bool = false
     var topInsetPadding: CGFloat = 6
     var onRefresh: () async -> Void = {}
 
     @State private var selectedPingIndex: Int = 0
+    @State private var selectedPingTaskID: Int? = nil
     @State private var processSortTab: ProcessSortTab = .cpu
     @State private var processes: [ProcessInfoItem] = []
     @State private var isLoadingProcesses: Bool = false
@@ -44,6 +46,27 @@ struct NodeOverviewView: View {
         isDarkCardSurface ? Color.white.opacity(0.60) : .secondary
     }
 
+    private var isHistoricalMode: Bool {
+        selectedRange != .realtime
+    }
+
+    private var historySnapshot: NodeHistorySnapshot? {
+        guard isHistoricalMode else { return nil }
+        return appState.historyCache[node.id]?[selectedRange]
+    }
+
+    private var isLoadingHistory: Bool {
+        guard isHistoricalMode else { return false }
+        return appState.isLoadingHistory(nodeID: node.id, range: selectedRange)
+    }
+
+    private var activePingTasks: [PingTaskSummary] {
+        if isHistoricalMode {
+            return historySnapshot?.pingTasks ?? []
+        }
+        return node.pingTasks
+    }
+
     private var sortedTopProcesses: [ProcessInfoItem] {
         let sorted: [ProcessInfoItem]
         switch processSortTab {
@@ -64,10 +87,15 @@ struct NodeOverviewView: View {
                     trafficQuotaCard
                 }
 
+                timeRangeSelectorBar
+
                 if appState.appearance.showPingAndLoss {
                     pingLatencyLossCard
                 }
                 metricGrid2x2
+                if shouldShowLoadAverageCard {
+                    loadAverageChartCard
+                }
                 networkRateChartCard
                 inlineProcessesCard
 
@@ -91,11 +119,21 @@ struct NodeOverviewView: View {
                 await loadProcesses(showSkeleton: false)
             }
         }
-        .onChange(of: node.pingTasks.count) { _, newCount in
-            if newCount == 0 {
+        .task(id: "\(node.id)-\(selectedRange.rawValue)") {
+            guard selectedRange != .realtime else { return }
+            await appState.loadNodeHistory(node: node, range: selectedRange)
+        }
+        .onChange(of: activePingTasks.map(\.id)) { _, newIDs in
+            if newIDs.isEmpty {
                 selectedPingIndex = 0
-            } else if selectedPingIndex >= newCount {
-                selectedPingIndex = newCount - 1
+                selectedPingTaskID = nil
+            } else {
+                if selectedPingIndex >= newIDs.count {
+                    selectedPingIndex = newIDs.count - 1
+                }
+                if let currentID = selectedPingTaskID, !newIDs.contains(currentID) {
+                    selectedPingTaskID = nil
+                }
             }
         }
         .sheet(item: $activeToolSheet) { sheet in
@@ -277,9 +315,145 @@ struct NodeOverviewView: View {
         .nodeDetailCard(cornerRadius: 20, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
     }
 
-    // MARK: - 3. Ping Latency & Loss Card (IMG_0150: 20 Ticks + 1/N Swipeable)
+    // MARK: - 2.5 Time-Range Selector (Komari TimeViewSelector)
+
+    private var timeRangeSelectorBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 3) {
+                ForEach(MetricTimeRange.allCases) { range in
+                    let isSelected = selectedRange == range
+                    Button {
+                        guard selectedRange != range else { return }
+                        withAnimation(.snappy(duration: 0.18)) {
+                            selectedRange = range
+                        }
+                    } label: {
+                        Text(range.label)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(
+                                isSelected
+                                    ? (isDarkCardSurface ? Color(hex: "#0F172A") : Color.white)
+                                    : cardSecondaryText
+                            )
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSelected
+                                    ? (isDarkCardSurface ? Color.white : Color(hex: "#3B82F6"))
+                                    : Color.clear,
+                                in: Capsule()
+                            )
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(
+                isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.06),
+                in: Capsule()
+            )
+
+            if isLoadingHistory {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(isDarkCardSurface ? .white : Color(hex: "#3B82F6"))
+                    .frame(width: 18, height: 18)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .nodeDetailCard(cornerRadius: 18, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
+    }
+
+    // MARK: - 3. Ping Latency & Loss Card (IMG_0150: 20 Ticks + Historical Ping Line Chart)
+
+    private static let pingSeriesPalette: [Color] = [
+        Color(hex: "#38BDF8"),
+        Color(hex: "#34D399"),
+        Color(hex: "#F59E0B"),
+        Color(hex: "#A78BFA"),
+        Color(hex: "#F472B6"),
+        Color(hex: "#FB7185")
+    ]
+
+    private func pingSeriesColor(for index: Int) -> Color {
+        Self.pingSeriesPalette[index % Self.pingSeriesPalette.count]
+    }
 
     private var pingLatencyLossCard: some View {
+        let tasks = activePingTasks
+        let hasChartableHistory = tasks.contains { task in
+            task.history.contains { $0.latencyMs >= 0 } && task.history.count >= 2
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color(hex: "#38BDF8"))
+                    .frame(width: 24, height: 24)
+                    .background(Color(hex: "#38BDF8").opacity(0.16), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("延迟信息")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(cardPrimaryText)
+                    .lineLimit(1)
+                Text(selectedRange.label)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(cardSecondaryText)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        isDarkCardSurface ? Color.white.opacity(0.10) : Color.primary.opacity(0.06),
+                        in: Capsule()
+                    )
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 6)
+                if isLoadingHistory || (isLoadingDetail && !isHistoricalMode && tasks.isEmpty) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(cardSecondaryText)
+                }
+            }
+
+            if isHistoricalMode {
+                if isLoadingHistory && historySnapshot == nil {
+                    pingChartSkeleton
+                } else if tasks.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.caption)
+                            .foregroundStyle(cardSecondaryText)
+                        Text("当前时间段（\(selectedRange.label)）暂无延迟记录")
+                            .font(.caption)
+                            .foregroundStyle(cardSecondaryText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 8)
+                } else {
+                    pingLatencyChartSection(tasks: tasks)
+                }
+            } else {
+                realtimePingTicksContent
+
+                if hasChartableHistory {
+                    Divider()
+                        .overlay(isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.06))
+                    pingLatencyChartSection(tasks: tasks)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .nodeDetailCard(cornerRadius: 20, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
+    }
+
+    @ViewBuilder
+    private var realtimePingTicksContent: some View {
         VStack(spacing: 8) {
             if isLoadingDetail && node.pingTasks.isEmpty {
                 HStack(spacing: 14) {
@@ -399,9 +573,144 @@ struct NodeOverviewView: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .nodeDetailCard(cornerRadius: 20, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
+    }
+
+    private var pingChartSkeleton: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                SkeletonShimmerPill(width: 64, height: 22, isDarkSurface: isDarkCardSurface)
+                SkeletonShimmerPill(width: 78, height: 22, isDarkSurface: isDarkCardSurface)
+                SkeletonShimmerPill(width: 72, height: 22, isDarkSurface: isDarkCardSurface)
+                Spacer(minLength: 0)
+            }
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isDarkCardSurface ? Color.white.opacity(0.06) : Color.primary.opacity(0.05))
+                .frame(height: 132)
+        }
+    }
+
+    @ViewBuilder
+    private func pingLatencyChartSection(tasks: [PingTaskSummary]) -> some View {
+        let displayedTasks: [(offset: Int, task: PingTaskSummary)] = {
+            let indexed = Array(tasks.enumerated()).map { (offset: $0.offset, task: $0.element) }
+            if let selectedID = selectedPingTaskID,
+               let match = indexed.first(where: { $0.task.id == selectedID }) {
+                return [match]
+            }
+            return indexed
+        }()
+
+        let focusedTask: PingTaskSummary? = {
+            if let selectedID = selectedPingTaskID,
+               let match = tasks.first(where: { $0.id == selectedID }) {
+                return match
+            }
+            let safeIndex = min(max(0, selectedPingIndex), max(0, tasks.count - 1))
+            return tasks.indices.contains(safeIndex) ? tasks[safeIndex] : tasks.first
+        }()
+
+        VStack(alignment: .leading, spacing: 8) {
+            if tasks.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button {
+                            selectedPingTaskID = nil
+                        } label: {
+                            Text("全部 (\(tasks.count))")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(
+                                    selectedPingTaskID == nil
+                                        ? (isDarkCardSurface ? Color(hex: "#0F172A") : Color.white)
+                                        : cardSecondaryText
+                                )
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    selectedPingTaskID == nil
+                                        ? (isDarkCardSurface ? Color.white : Color(hex: "#3B82F6"))
+                                        : (isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.06)),
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(Array(tasks.enumerated()), id: \.element.id) { idx, task in
+                            let isSelected = selectedPingTaskID == task.id
+                            let dotColor = pingSeriesColor(for: idx)
+                            Button {
+                                selectedPingTaskID = isSelected ? nil : task.id
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(dotColor)
+                                        .frame(width: 6, height: 6)
+                                    Text(task.name)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(
+                                    isSelected
+                                        ? (isDarkCardSurface ? Color(hex: "#0F172A") : Color.white)
+                                        : cardPrimaryText.opacity(0.86)
+                                )
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    isSelected
+                                        ? (isDarkCardSurface ? Color.white : dotColor)
+                                        : (isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.06)),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            if let statsTask = focusedTask {
+                pingStatsStrip(task: statsTask)
+            }
+
+            PingLatencyLineChartView(
+                series: displayedTasks.map { item in
+                    PingChartSeries(
+                        task: item.task,
+                        color: pingSeriesColor(for: item.offset)
+                    )
+                },
+                range: selectedRange,
+                isDarkSurface: isDarkCardSurface,
+                secondaryTextColor: cardSecondaryText
+            )
+        }
+    }
+
+    private func pingStatsStrip(task: PingTaskSummary) -> some View {
+        let latestText = task.latestMs >= 0 ? "\(task.latestMs)ms" : "超时"
+        let avgText = task.avgMs >= 0 ? "\(task.avgMs)ms" : "--"
+        let minText = task.minMs >= 0 ? "\(task.minMs)ms" : "--"
+        let maxText = task.maxMs >= 0 ? "\(task.maxMs)ms" : "--"
+        let lossText = String(format: "%.1f%%", task.lossPercent)
+        let lossColor: Color = task.lossPercent <= 0.01
+            ? Color(hex: "#34D399")
+            : (task.lossPercent < 5.0 ? Color(hex: "#F59E0B") : Color(hex: "#F87171"))
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                PingStatChip(label: "最新", value: latestText, valueColor: cardPrimaryText, isDarkSurface: isDarkCardSurface)
+                PingStatChip(label: "平均", value: avgText, valueColor: Color(hex: "#38BDF8"), isDarkSurface: isDarkCardSurface)
+                PingStatChip(label: "最小", value: minText, valueColor: Color(hex: "#34D399"), isDarkSurface: isDarkCardSurface)
+                PingStatChip(label: "最大", value: maxText, valueColor: Color(hex: "#F59E0B"), isDarkSurface: isDarkCardSurface)
+                PingStatChip(label: "丢包", value: lossText, valueColor: lossColor, isDarkSurface: isDarkCardSurface)
+                if let p50 = task.p50Ms, p50 >= 0 {
+                    PingStatChip(label: "P50", value: "\(p50)ms", valueColor: Color(hex: "#A78BFA"), isDarkSurface: isDarkCardSurface)
+                }
+                if let p99 = task.p99Ms, p99 >= 0 {
+                    PingStatChip(label: "P99", value: "\(p99)ms", valueColor: Color(hex: "#F472B6"), isDarkSurface: isDarkCardSurface)
+                }
+            }
+        }
     }
 
     // MARK: - 4. 2x2 Metric Grid (IMG_0150)
@@ -411,6 +720,71 @@ struct NodeOverviewView: View {
             ? [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
             : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
 
+        let cpuSamples: [MetricSample] = isHistoricalMode
+            ? Self.historicalChartSamples(historySnapshot?.cpuHistory ?? [])
+            : Self.chartSamples(node.cpuHistory, fallback: [MetricSample(timestamp: Date(), value: node.metrics.cpuPercent)])
+        let displayedCpuPercent: Double = {
+            if isHistoricalMode, let hist = historySnapshot?.cpuHistory, !hist.isEmpty {
+                return hist.map(\.value).reduce(0, +) / Double(hist.count)
+            }
+            return node.metrics.cpuPercent
+        }()
+
+        let ramSamples: [MetricSample] = isHistoricalMode
+            ? Self.historicalChartSamples(historySnapshot?.ramHistory ?? [])
+            : Self.chartSamples(node.ramHistory, fallback: [MetricSample(timestamp: Date(), value: node.metrics.ramPercent, secondaryValue: node.metrics.swapPercent)])
+        let displayedRamPercent: Double = {
+            if isHistoricalMode, let hist = historySnapshot?.ramHistory, !hist.isEmpty {
+                return hist.map(\.value).reduce(0, +) / Double(hist.count)
+            }
+            return node.metrics.ramPercent
+        }()
+        let displayedSwapPercent: Double = {
+            if isHistoricalMode, let hist = historySnapshot?.ramHistory {
+                let swapVals = hist.compactMap(\.secondaryValue)
+                if !swapVals.isEmpty {
+                    return swapVals.reduce(0, +) / Double(swapVals.count)
+                }
+            }
+            return node.metrics.swapPercent
+        }()
+
+        let connSamples: [MetricSample] = isHistoricalMode
+            ? Self.historicalChartSamples(historySnapshot?.connHistory ?? [])
+            : Self.chartSamples(
+                node.connHistory,
+                fallback: [MetricSample(
+                    timestamp: Date(),
+                    value: Double(node.metrics.tcpConnections),
+                    secondaryValue: Double(node.metrics.udpConnections),
+                    tertiaryValue: Double(node.metrics.processCount)
+                )]
+            )
+        let displayedTCP: Int = {
+            if isHistoricalMode, let hist = historySnapshot?.connHistory, !hist.isEmpty {
+                return Int((hist.map(\.value).reduce(0, +) / Double(hist.count)).rounded())
+            }
+            return node.metrics.tcpConnections
+        }()
+        let displayedUDP: Int = {
+            if isHistoricalMode, let hist = historySnapshot?.connHistory {
+                let vals = hist.compactMap(\.secondaryValue)
+                if !vals.isEmpty {
+                    return Int((vals.reduce(0, +) / Double(vals.count)).rounded())
+                }
+            }
+            return node.metrics.udpConnections
+        }()
+        let displayedProcesses: Int = {
+            if isHistoricalMode, let hist = historySnapshot?.connHistory {
+                let vals = hist.compactMap(\.tertiaryValue)
+                if !vals.isEmpty {
+                    return Int((vals.reduce(0, +) / Double(vals.count)).rounded())
+                }
+            }
+            return node.metrics.processCount
+        }()
+
         return LazyVGrid(columns: cols, spacing: 10) {
             // CPU Card
             VStack(alignment: .leading, spacing: 6) {
@@ -418,15 +792,21 @@ struct NodeOverviewView: View {
                     Image(systemName: "cpu")
                         .font(.caption2)
                         .foregroundStyle(Color(hex: "#38BDF8"))
-                    Text("CPU")
+                    Text(isHistoricalMode ? "CPU 均值" : "CPU")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(cardSecondaryText)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if let temp = node.metrics.temperatureCelsius, appState.appearance.showCPUTemperature, temp > 0 {
+                    if !isHistoricalMode, let temp = node.metrics.temperatureCelsius, appState.appearance.showCPUTemperature, temp > 0 {
                         Text(String(format: "%.0f°C", temp))
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(.orange)
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else if isHistoricalMode {
+                        Text(selectedRange.label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(cardSecondaryText)
                             .lineLimit(1)
                             .fixedSize()
                     }
@@ -434,7 +814,7 @@ struct NodeOverviewView: View {
                 .padding(.horizontal, 14)
 
                 HStack(alignment: .lastTextBaseline, spacing: 4) {
-                    Text(String(format: "%.1f%%", node.metrics.cpuPercent))
+                    Text(String(format: "%.1f%%", displayedCpuPercent))
                         .font(.title2.weight(.bold).monospacedDigit())
                         .foregroundStyle(cardPrimaryText)
                         .lineLimit(1)
@@ -456,21 +836,21 @@ struct NodeOverviewView: View {
 
                 Spacer(minLength: 0)
 
-                // Slim live progress bar + sparkline
+                // Slim progress bar + sparkline
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule()
                             .fill(isDarkCardSurface ? Color.white.opacity(0.10) : Color.primary.opacity(0.08))
                         Capsule()
                             .fill(Color(hex: "#3B82F6"))
-                            .frame(width: max(4, geo.size.width * min(1, max(0, node.metrics.cpuPercent / 100.0))))
+                            .frame(width: max(4, geo.size.width * min(1, max(0, displayedCpuPercent / 100.0))))
                     }
                 }
                 .frame(height: 3)
                 .padding(.horizontal, 14)
 
                 SparklineView(
-                    samples: Self.chartSamples(node.cpuHistory, fallback: [MetricSample(timestamp: Date(), value: node.metrics.cpuPercent)]),
+                    samples: cpuSamples,
                     color: Color(hex: "#3B82F6"),
                     maxY: 100
                 )
@@ -531,14 +911,14 @@ struct NodeOverviewView: View {
                     Image(systemName: "square.stack.3d.up")
                         .font(.caption2)
                         .foregroundStyle(Color(hex: "#60A5FA"))
-                    Text("内存")
+                    Text(isHistoricalMode ? "内存均值" : "内存")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(cardSecondaryText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
                     if node.metrics.swapTotalBytes > 0 {
-                        Text(String(format: "虚拟 %.1f%%", node.metrics.swapPercent))
+                        Text(String(format: "虚拟 %.1f%%", displayedSwapPercent))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(cardSecondaryText)
                             .lineLimit(1)
@@ -547,7 +927,7 @@ struct NodeOverviewView: View {
                 }
                 .padding(.horizontal, 14)
 
-                Text(String(format: "%.1f%%", node.metrics.ramPercent))
+                Text(String(format: "%.1f%%", displayedRamPercent))
                     .font(.title2.weight(.bold).monospacedDigit())
                     .foregroundStyle(cardPrimaryText)
                     .lineLimit(1)
@@ -562,14 +942,14 @@ struct NodeOverviewView: View {
                             .fill(isDarkCardSurface ? Color.white.opacity(0.10) : Color.primary.opacity(0.08))
                         Capsule()
                             .fill(Color(hex: "#8B5CF6"))
-                            .frame(width: max(4, geo.size.width * min(1, max(0, node.metrics.ramPercent / 100.0))))
+                            .frame(width: max(4, geo.size.width * min(1, max(0, displayedRamPercent / 100.0))))
                     }
                 }
                 .frame(height: 3)
                 .padding(.horizontal, 14)
 
                 DualSparklineView(
-                    samples: Self.chartSamples(node.ramHistory, fallback: [MetricSample(timestamp: Date(), value: node.metrics.ramPercent, secondaryValue: node.metrics.swapPercent)]),
+                    samples: ramSamples,
                     primaryColor: Color(hex: "#A78BFA"),
                     secondaryColor: Color(hex: "#F59E0B"),
                     maxY: 100
@@ -588,7 +968,7 @@ struct NodeOverviewView: View {
                     Image(systemName: "antenna.radiowaves.left.and.right")
                         .font(.caption2)
                         .foregroundStyle(Color(hex: "#60A5FA"))
-                    Text("连接与进程")
+                    Text(isHistoricalMode ? "连接与进程均值" : "连接与进程")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(cardSecondaryText)
                         .lineLimit(1)
@@ -597,21 +977,21 @@ struct NodeOverviewView: View {
 
                 HStack(spacing: 6) {
                     ConnectionStatColumn(
-                        count: node.metrics.tcpConnections,
+                        count: displayedTCP,
                         label: "TCP",
                         dotColor: Color(hex: "#F59E0B"),
                         valueColor: cardPrimaryText,
                         labelColor: cardSecondaryText
                     )
                     ConnectionStatColumn(
-                        count: node.metrics.udpConnections,
+                        count: displayedUDP,
                         label: "UDP",
                         dotColor: Color(hex: "#F87171"),
                         valueColor: cardPrimaryText,
                         labelColor: cardSecondaryText
                     )
                     ConnectionStatColumn(
-                        count: node.metrics.processCount,
+                        count: displayedProcesses,
                         label: "进程",
                         dotColor: Color(hex: "#34D399"),
                         valueColor: cardPrimaryText,
@@ -623,15 +1003,7 @@ struct NodeOverviewView: View {
                 Spacer(minLength: 0)
 
                 TriSparklineView(
-                    samples: Self.chartSamples(
-                        node.connHistory,
-                        fallback: [MetricSample(
-                            timestamp: Date(),
-                            value: Double(node.metrics.tcpConnections),
-                            secondaryValue: Double(node.metrics.udpConnections),
-                            tertiaryValue: Double(node.metrics.processCount)
-                        )]
-                    ),
+                    samples: connSamples,
                     primaryColor: Color(hex: "#F59E0B"),
                     secondaryColor: Color(hex: "#F87171"),
                     tertiaryColor: Color(hex: "#34D399")
@@ -644,6 +1016,170 @@ struct NodeOverviewView: View {
             .nodeDetailCard(cornerRadius: 20, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
             .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
+    }
+
+    // MARK: - 4.5 Historical Load Average Chart Card (负载信息)
+
+    private var shouldShowLoadAverageCard: Bool {
+        guard isHistoricalMode else { return false }
+        return isLoadingHistory || !(historySnapshot?.loadHistory.isEmpty ?? true)
+    }
+
+    private var loadAverageChartCard: some View {
+        let rawSamples = historySnapshot?.loadHistory ?? []
+        let samples = Self.historicalChartSamples(rawSamples)
+        let peakLoad = max(0.5, samples.flatMap { s in
+            [s.value, s.secondaryValue ?? 0, s.tertiaryValue ?? 0]
+        }.max() ?? 0.5)
+        let ceiling = max(1.0, (peakLoad * 1.18 * 2.0).rounded(.up) / 2.0)
+        let yMarks: [Double] = [ceiling * 0.25, ceiling * 0.5, ceiling * 0.75, ceiling]
+        let minDate = samples.first?.timestamp ?? Date().addingTimeInterval(-60)
+        let maxDate = samples.last?.timestamp ?? Date()
+        let xDomain: ClosedRange<Date> = minDate < maxDate ? minDate...maxDate : minDate...minDate.addingTimeInterval(60)
+        let xTicks = Self.boundaryTicks(minDate: xDomain.lowerBound, maxDate: xDomain.upperBound)
+        let avgLoad1: Double = rawSamples.isEmpty ? node.metrics.load1 : (rawSamples.map(\.value).reduce(0, +) / Double(rawSamples.count))
+        let maxLoad1: Double = rawSamples.map(\.value).max() ?? node.metrics.load1
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: "gauge.with.dots.needle.33percent")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(hex: "#818CF8"))
+                        .frame(width: 26, height: 26)
+                        .background(Color(hex: "#818CF8").opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Text("负载信息")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(cardPrimaryText)
+                        .lineLimit(1)
+                    Text(selectedRange.label)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(cardSecondaryText)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            isDarkCardSurface ? Color.white.opacity(0.10) : Color.primary.opacity(0.06),
+                            in: Capsule()
+                        )
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                Spacer(minLength: 6)
+                if !rawSamples.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(String(format: "均 %.2f", avgLoad1))
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(Color(hex: "#818CF8"))
+                        Text(String(format: "峰 %.2f", maxLoad1))
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(cardSecondaryText)
+                    }
+                    .lineLimit(1)
+                    .fixedSize()
+                }
+            }
+
+            if isLoadingHistory && historySnapshot == nil {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isDarkCardSurface ? Color.white.opacity(0.06) : Color.primary.opacity(0.05))
+                    .frame(height: 126)
+            } else if samples.isEmpty {
+                Text("当前时间段暂无负载记录")
+                    .font(.caption)
+                    .foregroundStyle(cardSecondaryText)
+                    .padding(.vertical, 12)
+            } else {
+                VStack(spacing: 4) {
+                    Chart {
+                        RuleMark(y: .value("Base", 0))
+                            .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.07))
+                            .lineStyle(StrokeStyle(lineWidth: 0.6))
+
+                        ForEach(samples, id: \.timestamp) { s in
+                            AreaMark(
+                                x: .value("Time", s.timestamp),
+                                yStart: .value("Zero", 0),
+                                yEnd: .value("Load1", max(0, s.value)),
+                                series: .value("Series", "1m")
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [Color(hex: "#818CF8").opacity(0.22), Color(hex: "#818CF8").opacity(0.0)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .interpolationMethod(.linear)
+
+                            LineMark(
+                                x: .value("Time", s.timestamp),
+                                y: .value("Load1", max(0, s.value)),
+                                series: .value("Series", "1m")
+                            )
+                            .foregroundStyle(Color(hex: "#818CF8"))
+                            .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                            .interpolationMethod(.linear)
+
+                            if let load5 = s.secondaryValue {
+                                LineMark(
+                                    x: .value("Time", s.timestamp),
+                                    y: .value("Load5", max(0, load5)),
+                                    series: .value("Series", "5m")
+                                )
+                                .foregroundStyle(Color(hex: "#38BDF8").opacity(0.85))
+                                .lineStyle(StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+                                .interpolationMethod(.linear)
+                            }
+                            if let load15 = s.tertiaryValue {
+                                LineMark(
+                                    x: .value("Time", s.timestamp),
+                                    y: .value("Load15", max(0, load15)),
+                                    series: .value("Series", "15m")
+                                )
+                                .foregroundStyle(Color(hex: "#34D399").opacity(0.8))
+                                .lineStyle(StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+                                .interpolationMethod(.linear)
+                            }
+                        }
+                    }
+                    .chartLegend(.hidden)
+                    .chartXScale(domain: xDomain)
+                    .chartYScale(domain: 0...(ceiling * 1.1))
+                    .chartYAxis {
+                        AxisMarks(preset: .inset, position: .leading, values: yMarks) { value in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6, dash: [3, 3]))
+                                .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.11) : Color.primary.opacity(0.09))
+                            AxisValueLabel(verticalSpacing: 3) {
+                                if let v = value.as(Double.self) {
+                                    Text(String(format: "%.2f", v))
+                                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(cardSecondaryText)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                        }
+                    }
+                    .chartXAxis {
+                        AxisMarks(values: xTicks) { _ in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
+                                .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.07) : Color.primary.opacity(0.06))
+                        }
+                    }
+                    .chartPlotStyle { $0.clipped() }
+                    .transaction { $0.animation = nil }
+                    .frame(height: 126)
+
+                    ChartBoundaryAxisLabels(
+                        ticks: xTicks,
+                        range: selectedRange,
+                        textColor: cardSecondaryText
+                    )
+                }
+            }
+        }
+        .padding(14)
+        .nodeDetailCard(cornerRadius: 22, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
     }
 
     private var vendorShortName: String {
@@ -665,12 +1201,14 @@ struct NodeOverviewView: View {
     }
 
     private var networkRateChartCard: some View {
-        let samples = Self.normalizedNetSamples(
-            node.netHistory,
-            currentDown: node.metrics.netDownBps,
-            currentUp: node.metrics.netUpBps,
-            fallbackTimestamp: node.metrics.updatedAt
-        )
+        let samples: [NetSpeedChartSample] = isHistoricalMode
+            ? Self.historicalNetSamples(historySnapshot?.netHistory ?? [])
+            : Self.normalizedNetSamples(
+                node.netHistory,
+                currentDown: node.metrics.netDownBps,
+                currentUp: node.metrics.netUpBps,
+                fallbackTimestamp: node.metrics.updatedAt
+            )
         let peakRate = samples.map { max($0.down, $0.up) }.max() ?? 0
         let chartCeiling = Self.niceSpeedCeiling(for: peakRate)
         let yMarks: [Double] = [
@@ -684,100 +1222,145 @@ struct NodeOverviewView: View {
         let xDomain: ClosedRange<Date> = minDate < maxDate
             ? minDate...maxDate
             : minDate...minDate.addingTimeInterval(2.5)
+        let xTicks = Self.boundaryTicks(minDate: xDomain.lowerBound, maxDate: xDomain.upperBound)
+        let displayedDownBps: Int64 = {
+            if isHistoricalMode {
+                guard !samples.isEmpty else { return 0 }
+                return Int64((samples.map(\.down).reduce(0, +) / Double(samples.count)).rounded())
+            }
+            return node.metrics.netDownBps
+        }()
+        let displayedUpBps: Int64 = {
+            if isHistoricalMode {
+                guard !samples.isEmpty else { return 0 }
+                return Int64((samples.map(\.up).reduce(0, +) / Double(samples.count)).rounded())
+            }
+            return node.metrics.netUpBps
+        }()
 
         return VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     networkRateTitle
                     Spacer(minLength: 6)
-                    networkSpeedLegend
+                    networkSpeedLegend(downBps: displayedDownBps, upBps: displayedUpBps)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     networkRateTitle
-                    networkSpeedLegend
+                    networkSpeedLegend(downBps: displayedDownBps, upBps: displayedUpBps)
                 }
             }
 
-            Chart {
-                RuleMark(y: .value("Base", 0))
-                    .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.07))
-                    .lineStyle(StrokeStyle(lineWidth: 0.6))
-
-                ForEach(samples) { s in
-                    AreaMark(
-                        x: .value("Time", s.timestamp),
-                        yStart: .value("Zero", 0),
-                        yEnd: .value("Download", s.down),
-                        series: .value("Series", "下载")
-                    )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color(hex: "#60A5FA").opacity(0.24), Color(hex: "#60A5FA").opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .interpolationMethod(.linear)
-
-                    LineMark(
-                        x: .value("Time", s.timestamp),
-                        y: .value("Download", s.down),
-                        series: .value("Series", "下载")
-                    )
-                    .foregroundStyle(Color(hex: "#60A5FA"))
-                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.linear)
-
-                    AreaMark(
-                        x: .value("Time", s.timestamp),
-                        yStart: .value("Zero", 0),
-                        yEnd: .value("Upload", s.up),
-                        series: .value("Series", "上传")
-                    )
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color(hex: "#34D399").opacity(0.18), Color(hex: "#34D399").opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .interpolationMethod(.linear)
-
-                    LineMark(
-                        x: .value("Time", s.timestamp),
-                        y: .value("Upload", s.up),
-                        series: .value("Series", "上传")
-                    )
-                    .foregroundStyle(Color(hex: "#34D399"))
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.linear)
+            if isHistoricalMode && isLoadingHistory && historySnapshot == nil {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isDarkCardSurface ? Color.white.opacity(0.06) : Color.primary.opacity(0.05))
+                    .frame(height: 174)
+            } else if isHistoricalMode && samples.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.caption)
+                        .foregroundStyle(cardSecondaryText)
+                    Text("当前时间段（\(selectedRange.label)）暂无速率记录")
+                        .font(.caption)
+                        .foregroundStyle(cardSecondaryText)
+                    Spacer(minLength: 0)
                 }
-            }
-            .chartLegend(.hidden)
-            .chartXScale(domain: xDomain)
-            .chartYScale(domain: 0...(chartCeiling * 1.14))
-            .chartYAxis {
-                AxisMarks(preset: .inset, position: .leading, values: yMarks) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6, dash: [3, 3]))
-                        .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.11) : Color.primary.opacity(0.09))
-                    AxisValueLabel(verticalSpacing: 3) {
-                        if let v = value.as(Double.self) {
-                            Text(Formatters.speed(Int64(v.rounded())))
-                                .font(.system(size: 10, weight: .medium).monospacedDigit())
-                                .foregroundStyle(cardSecondaryText)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                .padding(.vertical, 20)
+            } else {
+                VStack(spacing: 4) {
+                    Chart {
+                        RuleMark(y: .value("Base", 0))
+                            .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.07))
+                            .lineStyle(StrokeStyle(lineWidth: 0.6))
+
+                        ForEach(samples) { s in
+                            AreaMark(
+                                x: .value("Time", s.timestamp),
+                                yStart: .value("Zero", 0),
+                                yEnd: .value("Download", s.down),
+                                series: .value("Series", "下载")
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [Color(hex: "#60A5FA").opacity(0.24), Color(hex: "#60A5FA").opacity(0.0)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .interpolationMethod(.linear)
+
+                            LineMark(
+                                x: .value("Time", s.timestamp),
+                                y: .value("Download", s.down),
+                                series: .value("Series", "下载")
+                            )
+                            .foregroundStyle(Color(hex: "#60A5FA"))
+                            .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+                            .interpolationMethod(.linear)
+
+                            AreaMark(
+                                x: .value("Time", s.timestamp),
+                                yStart: .value("Zero", 0),
+                                yEnd: .value("Upload", s.up),
+                                series: .value("Series", "上传")
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [Color(hex: "#34D399").opacity(0.18), Color(hex: "#34D399").opacity(0.0)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .interpolationMethod(.linear)
+
+                            LineMark(
+                                x: .value("Time", s.timestamp),
+                                y: .value("Upload", s.up),
+                                series: .value("Series", "上传")
+                            )
+                            .foregroundStyle(Color(hex: "#34D399"))
+                            .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                            .interpolationMethod(.linear)
                         }
                     }
+                    .chartLegend(.hidden)
+                    .chartXScale(domain: xDomain)
+                    .chartYScale(domain: 0...(chartCeiling * 1.14))
+                    .chartYAxis {
+                        AxisMarks(preset: .inset, position: .leading, values: yMarks) { value in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6, dash: [3, 3]))
+                                .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.11) : Color.primary.opacity(0.09))
+                            AxisValueLabel(verticalSpacing: 3) {
+                                if let v = value.as(Double.self) {
+                                    Text(Formatters.speed(Int64(v.rounded())))
+                                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(cardSecondaryText)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                        }
+                    }
+                    .chartXAxis {
+                        AxisMarks(values: xTicks) { _ in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
+                                .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.07) : Color.primary.opacity(0.06))
+                        }
+                    }
+                    .chartPlotStyle { plotArea in
+                        plotArea.clipped()
+                    }
+                    .transaction { $0.animation = nil }
+                    .frame(height: 174)
+
+                    ChartBoundaryAxisLabels(
+                        ticks: xTicks,
+                        range: selectedRange,
+                        textColor: cardSecondaryText
+                    )
                 }
             }
-            .chartXAxis(.hidden)
-            .chartPlotStyle { plotArea in
-                plotArea.clipped()
-            }
-            .transaction { $0.animation = nil }
-            .frame(height: 174)
         }
         .padding(14)
         .nodeDetailCard(cornerRadius: 22, isDarkSurface: isDarkCardSurface, isGlass: appState.appearance.enableLiquidGlass)
@@ -795,16 +1378,31 @@ struct NodeOverviewView: View {
                 .foregroundStyle(cardPrimaryText)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+            if isHistoricalMode {
+                Text(selectedRange.label)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(cardSecondaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        isDarkCardSurface ? Color.white.opacity(0.10) : Color.primary.opacity(0.06),
+                        in: Capsule()
+                    )
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
     }
 
-    private var networkSpeedLegend: some View {
-        HStack(spacing: 10) {
+    private func networkSpeedLegend(downBps: Int64, upBps: Int64) -> some View {
+        let downPrefix = isHistoricalMode ? "均下" : "下载"
+        let upPrefix = isHistoricalMode ? "均上" : "上传"
+        return HStack(spacing: 10) {
             HStack(spacing: 4) {
                 Circle()
                     .fill(Color(hex: "#60A5FA"))
                     .frame(width: 6, height: 6)
-                Text("下载 \(Formatters.speed(node.metrics.netDownBps))")
+                Text("\(downPrefix) \(Formatters.speed(downBps))")
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.86) : Color(hex: "#3B82F6"))
                     .lineLimit(1)
@@ -814,7 +1412,7 @@ struct NodeOverviewView: View {
                 Circle()
                     .fill(Color(hex: "#34D399"))
                     .frame(width: 6, height: 6)
-                Text("上传 \(Formatters.speed(node.metrics.netUpBps))")
+                Text("\(upPrefix) \(Formatters.speed(upBps))")
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(isDarkCardSurface ? Color.white.opacity(0.86) : Color(hex: "#10B981"))
                     .lineLimit(1)
@@ -1040,11 +1638,7 @@ struct NodeOverviewView: View {
             isLoadingProcesses = false
             hasAttemptedProcessLoad = true
         }
-        let adapter = PanelAdapterFactory.makeAdapter(
-            for: panel,
-            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
-            customHeaders: appState.appearance.enabledCustomHeaderDictionary
-        )
+        let adapter = appState.adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             let list = try await adapter.fetchProcesses(node: node, secrets: secrets)
@@ -1114,6 +1708,63 @@ struct NodeOverviewView: View {
             return [earlier, only]
         }
         return base
+    }
+
+    static func deduplicatedSortedHistorical(_ raw: [MetricSample]) -> [MetricSample] {
+        guard !raw.isEmpty else { return [] }
+        let sorted = raw.sorted { $0.timestamp < $1.timestamp }
+        var deduped: [MetricSample] = []
+        deduped.reserveCapacity(sorted.count)
+        for sample in sorted {
+            if let last = deduped.last,
+               abs(last.timestamp.timeIntervalSince(sample.timestamp)) < 0.001 {
+                deduped[deduped.count - 1] = sample
+            } else {
+                deduped.append(sample)
+            }
+        }
+        return deduped
+    }
+
+    static func historicalChartSamples(_ raw: [MetricSample]) -> [MetricSample] {
+        let base = deduplicatedSortedHistorical(raw)
+        if base.count == 1, let only = base.first {
+            let earlier = MetricSample(
+                timestamp: only.timestamp.addingTimeInterval(-60),
+                value: only.value,
+                secondaryValue: only.secondaryValue,
+                tertiaryValue: only.tertiaryValue
+            )
+            return [earlier, only]
+        }
+        return base
+    }
+
+    static func historicalNetSamples(_ raw: [MetricSample]) -> [NetSpeedChartSample] {
+        let base = deduplicatedSortedHistorical(raw)
+        if base.isEmpty { return [] }
+        if base.count == 1, let only = base.first {
+            let d = max(0, only.value)
+            let u = max(0, only.secondaryValue ?? 0)
+            return [
+                NetSpeedChartSample(timestamp: only.timestamp.addingTimeInterval(-60), down: d, up: u),
+                NetSpeedChartSample(timestamp: only.timestamp, down: d, up: u)
+            ]
+        }
+        return base.map { sample in
+            NetSpeedChartSample(
+                timestamp: sample.timestamp,
+                down: max(0, sample.value),
+                up: max(0, sample.secondaryValue ?? 0)
+            )
+        }
+    }
+
+    static func boundaryTicks(minDate: Date, maxDate: Date) -> [Date] {
+        let span = maxDate.timeIntervalSince(minDate)
+        guard span > 1 else { return [minDate, maxDate] }
+        let midDate = minDate.addingTimeInterval(span / 2.0)
+        return [minDate, midDate, maxDate]
     }
 }
 
@@ -1223,6 +1874,309 @@ private struct PingTaskTicksRow: View {
                 }
             }
             .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+// MARK: - Ping Latency Line Chart & Komari Axis Helpers
+
+private enum ChartAxisDateFormatter {
+    static let hm: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    static let mdHm: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM/dd HH:mm"
+        return f
+    }()
+
+    static let md: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM/dd"
+        return f
+    }()
+
+    static func format(_ date: Date, for range: MetricTimeRange) -> String {
+        switch range {
+        case .realtime, .hours6, .hours12:
+            return hm.string(from: date)
+        case .day1:
+            return mdHm.string(from: date)
+        case .day30:
+            return md.string(from: date)
+        }
+    }
+}
+
+private struct ChartBoundaryAxisLabels: View {
+    let ticks: [Date]
+    let range: MetricTimeRange
+    let textColor: Color
+
+    var body: some View {
+        if ticks.count >= 3 {
+            HStack(spacing: 4) {
+                Text(ChartAxisDateFormatter.format(ticks[0], for: range))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(ChartAxisDateFormatter.format(ticks[1], for: range))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Text(ChartAxisDateFormatter.format(ticks[2], for: range))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(textColor)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+        } else if ticks.count == 2 {
+            HStack(spacing: 4) {
+                Text(ChartAxisDateFormatter.format(ticks[0], for: range))
+                Spacer(minLength: 4)
+                Text(ChartAxisDateFormatter.format(ticks[1], for: range))
+            }
+            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(textColor)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+        }
+    }
+}
+
+private struct PingStatChip: View {
+    let label: String
+    let value: String
+    let valueColor: Color
+    let isDarkSurface: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(isDarkSurface ? Color.white.opacity(0.56) : Color.secondary)
+            Text(value)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(valueColor)
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            isDarkSurface ? Color.white.opacity(0.06) : Color.primary.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+    }
+}
+
+private struct PingChartSeries: Identifiable {
+    let task: PingTaskSummary
+    let color: Color
+    var id: Int { task.id }
+}
+
+private struct PingChartPoint: Identifiable {
+    let id: String
+    let time: Date
+    let latencyMs: Double
+}
+
+private struct PingChartSegment: Identifiable {
+    let id: String
+    let color: Color
+    let points: [PingChartPoint]
+}
+
+private struct PingLatencyLineChartView: View {
+    let series: [PingChartSeries]
+    let range: MetricTimeRange
+    let isDarkSurface: Bool
+    let secondaryTextColor: Color
+
+    private var gapThresholdSeconds: TimeInterval {
+        switch range {
+        case .realtime: return 300
+        case .hours6: return 1800
+        case .hours12: return 3600
+        case .day1: return 7200
+        case .day30: return 86_400 * 1.5
+        }
+    }
+
+    private func buildChartData() -> (segments: [PingChartSegment], minDate: Date, maxDate: Date, maxLatency: Double) {
+        var segments: [PingChartSegment] = []
+        var minDate: Date?
+        var maxDate: Date?
+        var maxLatency: Double = 0
+
+        for item in series {
+            let sorted = item.task.history.sorted { $0.time < $1.time }
+            var deduped: [PingPoint] = []
+            deduped.reserveCapacity(sorted.count)
+            for pt in sorted {
+                if let last = deduped.last, abs(last.time.timeIntervalSince(pt.time)) < 0.001 {
+                    deduped[deduped.count - 1] = pt
+                } else {
+                    deduped.append(pt)
+                }
+            }
+
+            let effectiveGap = max(gapThresholdSeconds, Double(max(item.task.intervalSeconds, 60)) * 3.5)
+            var currentPoints: [PingChartPoint] = []
+            var segIndex = 0
+            var lastValidTime: Date?
+
+            for (ptIdx, pt) in deduped.enumerated() {
+                if minDate == nil || pt.time < minDate! { minDate = pt.time }
+                if maxDate == nil || pt.time > maxDate! { maxDate = pt.time }
+
+                if pt.latencyMs < 0 {
+                    if !currentPoints.isEmpty {
+                        segments.append(PingChartSegment(
+                            id: "\(item.task.id)-\(segIndex)",
+                            color: item.color,
+                            points: currentPoints
+                        ))
+                        segIndex += 1
+                        currentPoints = []
+                    }
+                    lastValidTime = nil
+                    continue
+                }
+
+                if let prev = lastValidTime, pt.time.timeIntervalSince(prev) > effectiveGap {
+                    if !currentPoints.isEmpty {
+                        segments.append(PingChartSegment(
+                            id: "\(item.task.id)-\(segIndex)",
+                            color: item.color,
+                            points: currentPoints
+                        ))
+                        segIndex += 1
+                        currentPoints = []
+                    }
+                }
+
+                let ms = Double(pt.latencyMs)
+                if ms > maxLatency { maxLatency = ms }
+                currentPoints.append(PingChartPoint(
+                    id: "\(item.task.id)-\(segIndex)-\(ptIdx)",
+                    time: pt.time,
+                    latencyMs: ms
+                ))
+                lastValidTime = pt.time
+            }
+
+            if !currentPoints.isEmpty {
+                segments.append(PingChartSegment(
+                    id: "\(item.task.id)-\(segIndex)",
+                    color: item.color,
+                    points: currentPoints
+                ))
+            }
+        }
+
+        let now = Date()
+        let resolvedMin = minDate ?? now.addingTimeInterval(-3600)
+        let resolvedMax = maxDate ?? now
+        return (segments, resolvedMin, resolvedMax, maxLatency)
+    }
+
+    private func niceLatencyCeiling(for peak: Double) -> Double {
+        let target = max(10.0, peak * 1.15)
+        let steps: [Double] = [10, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1500, 2000]
+        if let found = steps.first(where: { $0 >= target }) {
+            return found
+        }
+        return ceil(target / 500.0) * 500.0
+    }
+
+    var body: some View {
+        let data = buildChartData()
+        if data.segments.isEmpty {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(secondaryTextColor)
+                Text("当前时间段暂无有效延迟采样")
+                    .font(.caption)
+                    .foregroundStyle(secondaryTextColor)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 10)
+        } else {
+            let ceiling = niceLatencyCeiling(for: data.maxLatency)
+            let yMarks: [Double] = [ceiling * 0.25, ceiling * 0.5, ceiling * 0.75, ceiling]
+            let xDomain: ClosedRange<Date> = data.minDate < data.maxDate
+                ? data.minDate...data.maxDate
+                : data.minDate...data.minDate.addingTimeInterval(60)
+            let xTicks = NodeOverviewView.boundaryTicks(minDate: xDomain.lowerBound, maxDate: xDomain.upperBound)
+
+            VStack(spacing: 4) {
+                Chart {
+                    RuleMark(y: .value("Base", 0))
+                        .foregroundStyle(isDarkSurface ? Color.white.opacity(0.08) : Color.primary.opacity(0.07))
+                        .lineStyle(StrokeStyle(lineWidth: 0.6))
+
+                    ForEach(data.segments) { segment in
+                        if segment.points.count == 1, let only = segment.points.first {
+                            PointMark(
+                                x: .value("Time", only.time),
+                                y: .value("Latency", only.latencyMs)
+                            )
+                            .foregroundStyle(segment.color)
+                            .symbolSize(16)
+                        } else {
+                            ForEach(segment.points) { pt in
+                                LineMark(
+                                    x: .value("Time", pt.time),
+                                    y: .value("Latency", pt.latencyMs),
+                                    series: .value("Segment", segment.id)
+                                )
+                                .foregroundStyle(segment.color)
+                                .lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                                .interpolationMethod(.linear)
+                            }
+                        }
+                    }
+                }
+                .chartLegend(.hidden)
+                .chartXScale(domain: xDomain)
+                .chartYScale(domain: 0...(ceiling * 1.08))
+                .chartYAxis {
+                    AxisMarks(preset: .inset, position: .leading, values: yMarks) { value in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6, dash: [3, 3]))
+                            .foregroundStyle(isDarkSurface ? Color.white.opacity(0.11) : Color.primary.opacity(0.09))
+                        AxisValueLabel(verticalSpacing: 3) {
+                            if let v = value.as(Double.self) {
+                                Text("\(Int(v.rounded()))ms")
+                                    .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(secondaryTextColor)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks(values: xTicks) { _ in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
+                            .foregroundStyle(isDarkSurface ? Color.white.opacity(0.07) : Color.primary.opacity(0.06))
+                    }
+                }
+                .chartPlotStyle { $0.clipped() }
+                .transaction { $0.animation = nil }
+                .frame(height: 136)
+
+                ChartBoundaryAxisLabels(
+                    ticks: xTicks,
+                    range: range,
+                    textColor: secondaryTextColor
+                )
+            }
         }
     }
 }
