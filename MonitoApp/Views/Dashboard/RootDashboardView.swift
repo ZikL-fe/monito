@@ -13,7 +13,7 @@ struct RootDashboardView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottomTrailing) {
-                Color(.systemGroupedBackground)
+                Color.monitoCanvasBackground
                     .ignoresSafeArea()
 
                 ScrollView {

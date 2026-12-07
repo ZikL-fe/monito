@@ -100,8 +100,12 @@ struct RemoteTerminalView: View {
                 .padding()
             } else if let session {
                 SwiftTermRepresentable(session: session, bridge: terminalController)
-                    .background(Color(red: 0.96, green: 0.98, blue: 0.96))
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(Color(uiColor: UIColor { trait in
+                        trait.userInterfaceStyle == .dark
+                            ? UIColor(red: 0.09, green: 0.11, blue: 0.10, alpha: 1.0)
+                            : UIColor(red: 0.945, green: 0.968, blue: 0.948, alpha: 1.0)
+                    }))
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .padding(.horizontal, 12)
             } else {
                 VStack(spacing: 12) {
@@ -270,7 +274,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> TerminalView {
         let tv = TerminalView(frame: .zero)
         tv.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        tv.nativeBackgroundColor = UIColor(red: 0.96, green: 0.98, blue: 0.96, alpha: 1.0)
+        tv.nativeBackgroundColor = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.09, green: 0.11, blue: 0.10, alpha: 1.0)
+                : UIColor(red: 0.945, green: 0.968, blue: 0.948, alpha: 1.0)
+        }
         tv.nativeForegroundColor = UIColor.label
         tv.caretColor = UIColor.systemBlue
         tv.terminalDelegate = context.coordinator

@@ -19,6 +19,14 @@ public extension Color {
             opacity: Double(a) / 255
         )
     }
+
+    static var monitoCanvasBackground: Color {
+        Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor.systemGroupedBackground
+                : UIColor(red: 0.965, green: 0.969, blue: 0.976, alpha: 1.0) // #F6F7F9
+        })
+    }
 }
 
 public struct MonitoCardSurface: ViewModifier {
@@ -31,15 +39,20 @@ public struct MonitoCardSurface: ViewModifier {
             .background {
                 if isGlass {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(.ultraThinMaterial)
+                        .fill(colorScheme == .dark ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.white.opacity(0.92)))
                         .overlay(
                             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.65), lineWidth: 1)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.05), lineWidth: 0.8)
                         )
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.045), radius: 10, x: 0, y: 3)
                 } else {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color.white)
-                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 12, x: 0, y: 4)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.045), lineWidth: 0.8)
+                        )
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.04), radius: 10, x: 0, y: 3)
                 }
             }
     }
@@ -57,7 +70,7 @@ public extension View {
                 Capsule()
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
             )
-            .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
+            .shadow(color: Color.black.opacity(0.07), radius: 8, x: 0, y: 3)
     }
 }
 
@@ -69,7 +82,7 @@ public struct FlagBadge: View {
     public var body: some View {
         let emoji = Formatters.flagEmoji(for: region)
         Text(emoji)
-            .font(.system(size: size * 0.68))
+            .font(.system(size: size * 0.72))
             .frame(width: size, height: size)
             .background(Color(.tertiarySystemFill))
             .clipShape(style == .circle ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 7, style: .continuous)))
@@ -84,19 +97,19 @@ public struct OnlineStatusPill: View {
         HStack(spacing: 5) {
             Circle()
                 .fill(pillColor)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
             Text(labelText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(pillColor)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(pillColor.opacity(0.13), in: Capsule())
+        .background(pillColor.opacity(0.12), in: Capsule())
     }
 
     private var pillColor: Color {
         if isExpired { return .orange }
-        return isOnline ? Color(hex: "#10B981") : Color(hex: "#EF4444")
+        return isOnline ? Color(hex: "#16A34A") : Color(hex: "#EF4444")
     }
 
     private var labelText: String {
@@ -114,13 +127,13 @@ public struct RingGaugeView: View {
     public var body: some View {
         ZStack {
             Circle()
-                .stroke(tint.opacity(0.16), lineWidth: lineWidth)
+                .stroke(tint.opacity(0.18), lineWidth: lineWidth)
             Circle()
                 .trim(from: 0, to: min(1, max(0, progress)))
                 .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             Text(centerText)
-                .font(.caption.weight(.bold))
+                .font(.subheadline.weight(.bold))
                 .monospacedDigit()
         }
     }

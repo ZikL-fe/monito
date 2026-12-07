@@ -19,7 +19,7 @@ struct NodeCardRouterView: View {
     }
 }
 
-// MARK: - 1. Full Card Style (Screenshot 1 & 2)
+// MARK: - 1. Full Card Style (Matches App Store Poster 1 & 2 Node List)
 
 private struct FullNodeCardView: View {
     let node: ServerNode
@@ -27,13 +27,14 @@ private struct FullNodeCardView: View {
     let connectionState: ConnectionState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
+            // Header: Flag + Name + Temp/Group + Online Pill
             HStack(spacing: 10) {
                 FlagBadge(region: node.region, style: appearance.flagStyle, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(node.name)
-                            .font(.headline.weight(.semibold))
+                            .font(.headline.weight(.bold))
                             .lineLimit(1)
                         if let temp = node.metrics.temperatureCelsius, appearance.showCPUTemperature, temp > 0 {
                             Text(String(format: "%.0f°C", temp))
@@ -44,14 +45,14 @@ private struct FullNodeCardView: View {
                                 .background(Color.orange.opacity(0.12), in: Capsule())
                         }
                     }
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(node.os)
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         if !node.group.isEmpty {
                             Text("· \(node.group)")
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -60,37 +61,88 @@ private struct FullNodeCardView: View {
                 OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
             }
 
-            HStack(spacing: 10) {
-                MetricMiniBar(title: "CPU", valueText: String(format: "%.1f%%", node.metrics.cpuPercent), progress: node.metrics.cpuPercent / 100.0, tint: .blue)
-                MetricMiniBar(title: "内存", valueText: String(format: "%.0f%%", node.metrics.ramPercent), progress: node.metrics.ramPercent / 100.0, tint: .purple)
-                MetricMiniBar(title: "磁盘", valueText: String(format: "%.0f%%", node.metrics.diskPercent), progress: node.metrics.diskPercent / 100.0, tint: .green)
+            // Three inline metric bars matching Poster 1 & 2 right/left preview
+            HStack(spacing: 12) {
+                PosterMetricBar(
+                    icon: "cpu",
+                    title: "CPU",
+                    valueText: String(format: "%.0f%%", node.metrics.cpuPercent),
+                    progress: node.metrics.cpuPercent / 100.0,
+                    tint: Color(hex: "#3B82F6")
+                )
+                PosterMetricBar(
+                    icon: "square.stack.3d.up",
+                    title: "内存",
+                    valueText: String(format: "%.0f%%", node.metrics.ramPercent),
+                    progress: node.metrics.ramPercent / 100.0,
+                    tint: Color(hex: "#F59E0B")
+                )
+                PosterMetricBar(
+                    icon: "internaldrive",
+                    title: "磁盘",
+                    valueText: String(format: "%.0f%%", node.metrics.diskPercent),
+                    progress: node.metrics.diskPercent / 100.0,
+                    tint: Color(hex: "#10B981")
+                )
             }
 
-            HStack {
-                HStack(spacing: 10) {
-                    Label(Formatters.speed(node.metrics.netDownBps), systemImage: "arrow.down")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.blue)
-                        .monospacedDigit()
-                    Label(Formatters.speed(node.metrics.netUpBps), systemImage: "arrow.up")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
-                        .monospacedDigit()
+            // Footer: Speeds + Latency + Uptime
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(Color(hex: "#3B82F6"))
+                    Text("↑ \(Formatters.speed(node.metrics.netUpBps))")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(Color(hex: "#10B981"))
                 }
                 Spacer()
                 if let ms = node.metrics.latencyMs, ms > 0 {
                     Text("\(ms) ms")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(ms < 100 ? .green : (ms < 220 ? .orange : .red))
-                        .monospacedDigit()
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(ms < 100 ? Color(hex: "#16A34A") : (ms < 220 ? .orange : .red))
                 }
-                Text("运行 \(Formatters.uptime(node.metrics.uptimeSeconds))")
-                    .font(.caption)
+                Text(Formatters.uptime(node.metrics.uptimeSeconds))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
         }
         .padding(16)
-        .monitoCard(cornerRadius: 22, isGlass: appearance.enableLiquidGlass)
+        .monitoCard(cornerRadius: 20, isGlass: appearance.enableLiquidGlass)
+    }
+}
+
+private struct PosterMetricBar: View {
+    let icon: String
+    let title: String
+    let valueText: String
+    let progress: Double
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                Text(valueText)
+                    .font(.caption2.weight(.bold).monospacedDigit())
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(tint.opacity(0.16))
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: geo.size.width * min(1, max(0, progress)))
+                }
+            }
+            .frame(height: 4.5)
+        }
     }
 }
 
@@ -105,7 +157,7 @@ private struct CollapsedNodeCardView: View {
         HStack(spacing: 10) {
             FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
             Circle()
-                .fill(node.isOnline ? Color.green : Color.red)
+                .fill(node.isOnline ? Color(hex: "#16A34A") : Color.red)
                 .frame(width: 7, height: 7)
             Text(node.name)
                 .font(.subheadline.weight(.semibold))
@@ -113,10 +165,10 @@ private struct CollapsedNodeCardView: View {
             Spacer()
             Text(String(format: "C %.0f%%", node.metrics.cpuPercent))
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.blue)
+                .foregroundStyle(Color(hex: "#3B82F6"))
             Text(String(format: "M %.0f%%", node.metrics.ramPercent))
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.purple)
+                .foregroundStyle(.orange)
             VStack(alignment: .trailing, spacing: 1) {
                 Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
                     .font(.caption2.monospacedDigit())
@@ -144,7 +196,7 @@ private struct GlassWidgetNodeCardView: View {
             HStack {
                 FlagBadge(region: node.region, style: appearance.flagStyle, size: 26)
                 Text(node.name)
-                    .font(.headline)
+                    .font(.headline.weight(.bold))
                 Spacer()
                 if let ms = node.metrics.latencyMs, ms > 0 {
                     HStack(spacing: 4) {
@@ -152,30 +204,30 @@ private struct GlassWidgetNodeCardView: View {
                         Text("\(ms)ms")
                     }
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color(hex: "#3B82F6"))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.blue.opacity(0.12), in: Capsule())
+                    .background(Color.blue.opacity(0.1), in: Capsule())
                 }
                 OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
             }
 
             HStack(spacing: 12) {
-                RingGaugeView(progress: node.metrics.cpuPercent / 100.0, centerText: String(format: "%.0f%%", node.metrics.cpuPercent), tint: .blue, lineWidth: 5)
+                RingGaugeView(progress: node.metrics.cpuPercent / 100.0, centerText: String(format: "%.0f%%", node.metrics.cpuPercent), tint: Color(hex: "#3B82F6"), lineWidth: 5)
                     .frame(width: 44, height: 44)
                 RingGaugeView(progress: node.metrics.ramPercent / 100.0, centerText: String(format: "%.0f%%", node.metrics.ramPercent), tint: .purple, lineWidth: 5)
                     .frame(width: 44, height: 44)
-                RingGaugeView(progress: node.metrics.diskPercent / 100.0, centerText: String(format: "%.0f%%", node.metrics.diskPercent), tint: .green, lineWidth: 5)
+                RingGaugeView(progress: node.metrics.diskPercent / 100.0, centerText: String(format: "%.0f%%", node.metrics.diskPercent), tint: Color(hex: "#10B981"), lineWidth: 5)
                     .frame(width: 44, height: 44)
 
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
                     Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
                         .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(hex: "#3B82F6"))
                     Text("↑ \(Formatters.speed(node.metrics.netUpBps))")
                         .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Color(hex: "#10B981"))
                     Text("总 \(Formatters.bytes(node.metrics.totalUpBytes + node.metrics.totalDownBytes))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -183,7 +235,7 @@ private struct GlassWidgetNodeCardView: View {
             }
         }
         .padding(16)
-        .monitoCard(cornerRadius: 24, isGlass: true)
+        .monitoCard(cornerRadius: 22, isGlass: true)
     }
 }
 
@@ -196,12 +248,11 @@ private struct SegmentedNodeCardView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Segment 1: Header & Plan Badges
             HStack(spacing: 10) {
                 FlagBadge(region: node.region, style: appearance.flagStyle, size: 26)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(node.name)
-                        .font(.headline)
+                        .font(.headline.weight(.bold))
                     HStack(spacing: 6) {
                         if node.billing.price > 0 {
                             Text(String(format: "%.2f %@", node.billing.price, node.billing.currency))
@@ -211,7 +262,7 @@ private struct SegmentedNodeCardView: View {
                         if let days = node.billing.remainingDays() {
                             Text(days >= 0 ? "剩余 \(days) 天" : "已过期 \(-days) 天")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(days <= 7 ? .orange : .green)
+                                .foregroundStyle(days <= 7 ? .orange : Color(hex: "#16A34A"))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background((days <= 7 ? Color.orange : Color.green).opacity(0.12), in: Capsule())
@@ -225,18 +276,16 @@ private struct SegmentedNodeCardView: View {
 
             Divider().opacity(0.4)
 
-            // Segment 2: Metrics
-            HStack(spacing: 10) {
-                MetricMiniBar(title: "CPU", valueText: String(format: "%.1f%%", node.metrics.cpuPercent), progress: node.metrics.cpuPercent / 100.0, tint: .blue)
-                MetricMiniBar(title: "内存", valueText: String(format: "%.0f%%", node.metrics.ramPercent), progress: node.metrics.ramPercent / 100.0, tint: .purple)
-                MetricMiniBar(title: "磁盘", valueText: String(format: "%.0f%%", node.metrics.diskPercent), progress: node.metrics.diskPercent / 100.0, tint: .green)
+            HStack(spacing: 12) {
+                PosterMetricBar(icon: "cpu", title: "CPU", valueText: String(format: "%.1f%%", node.metrics.cpuPercent), progress: node.metrics.cpuPercent / 100.0, tint: Color(hex: "#3B82F6"))
+                PosterMetricBar(icon: "square.stack.3d.up", title: "内存", valueText: String(format: "%.0f%%", node.metrics.ramPercent), progress: node.metrics.ramPercent / 100.0, tint: .purple)
+                PosterMetricBar(icon: "internaldrive", title: "磁盘", valueText: String(format: "%.0f%%", node.metrics.diskPercent), progress: node.metrics.diskPercent / 100.0, tint: Color(hex: "#10B981"))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
             Divider().opacity(0.4)
 
-            // Segment 3: Traffic & Quota
             HStack {
                 Text("↓ \(Formatters.speed(node.metrics.netDownBps))  ↑ \(Formatters.speed(node.metrics.netUpBps))")
                     .font(.caption.monospacedDigit())
@@ -253,35 +302,5 @@ private struct SegmentedNodeCardView: View {
             .padding(.vertical, 10)
         }
         .monitoCard(cornerRadius: 20, isGlass: appearance.enableLiquidGlass)
-    }
-}
-
-private struct MetricMiniBar: View {
-    let title: String
-    let valueText: String
-    let progress: Double
-    let tint: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(valueText)
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-            }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(tint.opacity(0.16))
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: geo.size.width * min(1, max(0, progress)))
-                }
-            }
-            .frame(height: 5)
-        }
     }
 }

@@ -529,11 +529,16 @@ private struct SemanticFolderIcon: View {
         ZStack {
             Image(systemName: info.symbol)
                 .font(.system(size: size))
-                .foregroundStyle(item.isDirectory ? Color(hex: "#38BDF8") : (item.isImage ? .purple : .blue))
-            if let overlay = info.overlay {
+                .foregroundStyle(item.isDirectory ? Color(hex: "#58B9EE") : (item.isImage ? .purple : Color(hex: "#3B82F6")))
+            if item.isDirectory && item.name.lowercased() == "tmp" {
+                Text("tmp")
+                    .font(.system(size: size * 0.25, weight: .bold))
+                    .foregroundStyle(Color(hex: "#1E6F9F"))
+                    .offset(y: size * 0.08)
+            } else if let overlay = info.overlay {
                 Image(systemName: overlay)
                     .font(.system(size: size * 0.34, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(item.isDirectory ? Color(hex: "#1E6F9F") : .white.opacity(0.92))
                     .offset(y: size * 0.08)
             }
         }

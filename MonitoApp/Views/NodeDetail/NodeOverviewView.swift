@@ -19,7 +19,7 @@ struct NodeOverviewView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 hardwareSummaryCard
                 metricGrid2x2
                 networkRateChartCard
@@ -31,8 +31,8 @@ struct NodeOverviewView: View {
                 managementToolsSection
             }
             .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 86)
+            .padding(.top, 6)
+            .padding(.bottom, 92)
         }
         .sheet(item: $activeToolSheet) { sheet in
             NavigationStack {
@@ -48,10 +48,10 @@ struct NodeOverviewView: View {
         }
     }
 
-    // MARK: - 1. Hardware & System Summary Card (Poster 1)
+    // MARK: - 1. Hardware & System Summary Card (Exact OVH Poster 1 Layout)
 
     private var hardwareSummaryCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 FlagBadge(region: node.region, style: appState.appearance.flagStyle, size: 30)
                 Text(node.name)
@@ -59,41 +59,46 @@ struct NodeOverviewView: View {
                 Spacer()
                 OnlineStatusPill(isOnline: node.isOnline)
             }
+            .padding(.bottom, 2)
 
-            InfoFieldRow(icon: "cpu", label: "CPU", value: node.cpuName)
+            InfoSubPill(icon: "cpu", label: "CPU", value: node.cpuName, iconColor: Color(hex: "#6366F1"))
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                InfoFieldRow(icon: "server.rack", label: "操作系统", value: node.os, customIcon: AnyView(OSDistroBadge(osName: node.os)))
-                InfoFieldRow(icon: "number", label: "架构", value: node.arch)
-                InfoFieldRow(icon: "gauge.with.dots.needle.33percent", label: "负载", value: String(format: "%.2f / %.2f / %.2f", node.metrics.load1, node.metrics.load5, node.metrics.load15))
-                InfoFieldRow(icon: "clock", label: "运行时间", value: Formatters.uptime(node.metrics.uptimeSeconds))
-                InfoFieldRow(
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                InfoSubPill(icon: "server.rack", label: "操作系统", value: node.os, customIcon: AnyView(OSDistroBadge(osName: node.os)))
+                InfoSubPill(icon: "number.square", label: "架构", value: node.arch, iconColor: Color(hex: "#38BDF8"))
+                InfoSubPill(icon: "gauge.with.dots.needle.33percent", label: "负载", value: String(format: "%.2f / %.2f / %.2f", node.metrics.load1, node.metrics.load5, node.metrics.load15), iconColor: Color(hex: "#60A5FA"))
+                InfoSubPill(icon: "clock", label: "运行时间", value: Formatters.uptime(node.metrics.uptimeSeconds), iconColor: Color(hex: "#6366F1"))
+                InfoSubPill(
                     icon: "square.stack.3d.up",
                     label: "内存大小",
                     value: Formatters.bytes(node.metrics.ramTotalBytes),
-                    trailingNote: node.metrics.swapTotalBytes > 0 ? "虚拟 \(Formatters.bytes(node.metrics.swapTotalBytes))" : nil
+                    trailingNote: node.metrics.swapTotalBytes > 0 ? "虚拟 \(Formatters.bytes(node.metrics.swapTotalBytes))" : nil,
+                    iconColor: Color(hex: "#818CF8")
                 )
-                InfoFieldRow(icon: "internaldrive", label: "硬盘大小", value: Formatters.bytes(node.metrics.diskTotalBytes))
-                InfoFieldRow(icon: "arrow.up.circle", label: "上传总量", value: Formatters.bytes(node.metrics.totalUpBytes), iconColor: .green)
-                InfoFieldRow(icon: "arrow.down.circle", label: "下载总量", value: Formatters.bytes(node.metrics.totalDownBytes), iconColor: .blue)
+                InfoSubPill(icon: "internaldrive", label: "硬盘大小", value: Formatters.bytes(node.metrics.diskTotalBytes), iconColor: Color(hex: "#6366F1"))
+                InfoSubPill(icon: "arrow.up.circle", label: "上传总量", value: Formatters.bytes(node.metrics.totalUpBytes), iconColor: Color(hex: "#10B981"))
+                InfoSubPill(icon: "arrow.down.circle", label: "下载总量", value: Formatters.bytes(node.metrics.totalDownBytes), iconColor: Color(hex: "#3B82F6"))
             }
         }
-        .padding(16)
-        .monitoCard(cornerRadius: 24, isGlass: appState.appearance.enableLiquidGlass)
+        .padding(14)
+        .monitoCard(cornerRadius: 22, isGlass: appState.appearance.enableLiquidGlass)
     }
 
-    // MARK: - 2. 2x2 Metric Cards with Charts (Poster 1)
+    // MARK: - 2. 2x2 Metric Cards (Exact Poster 1 Layout)
 
     private var metricGrid2x2: some View {
         let cols = horizontalSizeClass == .regular
             ? [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
-            : [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+            : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
 
-        return LazyVGrid(columns: cols, spacing: 12) {
-            // CPU Sparkline Card
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("CPU", systemImage: "cpu")
+        return LazyVGrid(columns: cols, spacing: 10) {
+            // CPU Card
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "cpu")
+                        .font(.caption2)
+                        .foregroundStyle(Color(hex: "#6366F1"))
+                    Text("CPU")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -103,25 +108,36 @@ struct NodeOverviewView: View {
                             .foregroundStyle(.orange)
                     }
                 }
+                .padding(.horizontal, 14)
+
                 HStack(alignment: .lastTextBaseline) {
                     Text(String(format: "%.1f%%", node.metrics.cpuPercent))
                         .font(.title2.weight(.bold).monospacedDigit())
                     Spacer()
-                    Text(node.cpuVendorLabel)
+                    Text(vendorShortName)
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(hex: "#0284C7"))
                 }
-                SparklineView(samples: node.cpuHistory.isEmpty ? [MetricSample(timestamp: Date(), value: node.metrics.cpuPercent)] : node.cpuHistory, color: .blue, maxY: 100)
+                .padding(.horizontal, 14)
+
+                SparklineView(samples: node.cpuHistory.isEmpty ? [MetricSample(timestamp: Date(), value: node.metrics.cpuPercent)] : node.cpuHistory, color: Color(hex: "#3B82F6"), maxY: 100)
                     .frame(height: 36)
             }
-            .padding(14)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
             .monitoCard(cornerRadius: 20, isGlass: appState.appearance.enableLiquidGlass)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
 
             // Disk Ring Card
-            VStack(alignment: .leading, spacing: 8) {
-                Label("磁盘", systemImage: "internaldrive")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "internaldrive")
+                        .font(.caption2)
+                        .foregroundStyle(Color(hex: "#10B981"))
+                    Text("磁盘")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(String(format: "%.0f%%", node.metrics.diskPercent))
@@ -136,7 +152,7 @@ struct NodeOverviewView: View {
                         progress: node.metrics.diskPercent / 100.0,
                         centerText: String(format: "%.0f", node.metrics.diskPercent),
                         tint: Color(hex: "#10B981"),
-                        lineWidth: 6
+                        lineWidth: 6.5
                     )
                     .frame(width: 52, height: 52)
                 }
@@ -144,10 +160,13 @@ struct NodeOverviewView: View {
             .padding(14)
             .monitoCard(cornerRadius: 20, isGlass: appState.appearance.enableLiquidGlass)
 
-            // Memory + Swap Sparkline Card
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("内存", systemImage: "square.stack.3d.up")
+            // Memory + Swap Card
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.caption2)
+                        .foregroundStyle(Color(hex: "#8B5CF6"))
+                    Text("内存")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -157,74 +176,106 @@ struct NodeOverviewView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .padding(.horizontal, 14)
+
                 Text(String(format: "%.1f%%", node.metrics.ramPercent))
                     .font(.title2.weight(.bold).monospacedDigit())
+                    .padding(.horizontal, 14)
+
                 DualSparklineView(
                     samples: node.ramHistory.isEmpty ? [MetricSample(timestamp: Date(), value: node.metrics.ramPercent, secondaryValue: node.metrics.swapPercent)] : node.ramHistory,
-                    primaryColor: .purple,
-                    secondaryColor: .orange,
+                    primaryColor: Color(hex: "#8B5CF6"),
+                    secondaryColor: Color(hex: "#F59E0B"),
                     maxY: 100
                 )
                 .frame(height: 36)
             }
-            .padding(14)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
             .monitoCard(cornerRadius: 20, isGlass: appState.appearance.enableLiquidGlass)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
 
             // Connections & Processes Card
-            VStack(alignment: .leading, spacing: 8) {
-                Label("连接与进程", systemImage: "antenna.radiowaves.left.and.right")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.caption2)
+                        .foregroundStyle(Color(hex: "#818CF8"))
+                    Text("连接与进程")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text("\(node.metrics.tcpConnections)")
                             .font(.headline.weight(.bold).monospacedDigit())
                         Label("TCP", systemImage: "circle.fill")
                             .font(.system(size: 9))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color(hex: "#F59E0B"))
                     }
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text("\(node.metrics.udpConnections)")
                             .font(.headline.weight(.bold).monospacedDigit())
                         Label("UDP", systemImage: "circle.fill")
                             .font(.system(size: 9))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Color(hex: "#EF4444"))
                     }
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text("\(node.metrics.processCount)")
                             .font(.headline.weight(.bold).monospacedDigit())
                         Label("进程", systemImage: "circle.fill")
                             .font(.system(size: 9))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Color(hex: "#10B981"))
                     }
                 }
+                .padding(.horizontal, 14)
+
                 SparklineView(
                     samples: node.connHistory.isEmpty ? [MetricSample(timestamp: Date(), value: Double(node.metrics.tcpConnections))] : node.connHistory,
-                    color: .green,
+                    color: Color(hex: "#10B981"),
                     maxY: nil
                 )
-                .frame(height: 28)
+                .frame(height: 30)
             }
-            .padding(14)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
             .monitoCard(cornerRadius: 20, isGlass: appState.appearance.enableLiquidGlass)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
     }
 
-    // MARK: - 3. Upload / Download Speed Chart (Poster 1)
+    private var vendorShortName: String {
+        let lower = node.cpuName.lowercased()
+        if lower.contains("intel") { return "intel." }
+        if lower.contains("amd") || lower.contains("epyc") || lower.contains("ryzen") { return "AMD" }
+        if lower.contains("apple") { return "Apple" }
+        return node.arch
+    }
+
+    // MARK: - 3. Upload / Download Speed Chart (Poster 1 Bottom)
 
     private var networkRateChartCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("上传下载速率", systemImage: "waveform.path.ecg")
-                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(hex: "#6366F1"))
+                        .frame(width: 26, height: 26)
+                        .background(Color(hex: "#6366F1").opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Text("上传下载速率")
+                        .font(.subheadline.weight(.semibold))
+                }
                 Spacer()
                 HStack(spacing: 10) {
                     Label("下载 \(Formatters.speed(node.metrics.netDownBps))", systemImage: "circle.fill")
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(hex: "#3B82F6"))
                     Label("上传 \(Formatters.speed(node.metrics.netUpBps))", systemImage: "circle.fill")
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Color(hex: "#10B981"))
                 }
             }
 
@@ -239,7 +290,7 @@ struct NodeOverviewView: View {
                         y: .value("Download", s.value),
                         series: .value("Series", "下载")
                     )
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(Color(hex: "#3B82F6"))
                     .interpolationMethod(.catmullRom)
 
                     if let up = s.secondaryValue {
@@ -248,30 +299,31 @@ struct NodeOverviewView: View {
                             y: .value("Upload", up),
                             series: .value("Series", "上传")
                         )
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Color(hex: "#10B981"))
                         .interpolationMethod(.catmullRom)
                     }
                 }
             }
             .chartYAxis {
                 AxisMarks(position: .leading) { value in
-                    AxisGridLine()
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                     AxisValueLabel {
                         if let v = value.as(Double.self) {
                             Text(Formatters.speed(Int64(v)))
                                 .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
             .chartXAxis(.hidden)
-            .frame(height: 150)
+            .frame(height: 155)
         }
-        .padding(16)
+        .padding(14)
         .monitoCard(cornerRadius: 22, isGlass: appState.appearance.enableLiquidGlass)
     }
 
-    // MARK: - 4. Network Quality / Ping Section (v1.2.2 Swipe or Expand)
+    // MARK: - 4. Network Quality / Ping Section
 
     private var networkQualitySection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -302,7 +354,7 @@ struct NodeOverviewView: View {
                 .frame(height: 185)
             }
         }
-        .padding(16)
+        .padding(14)
         .monitoCard(cornerRadius: 22, isGlass: appState.appearance.enableLiquidGlass)
     }
 
@@ -315,30 +367,31 @@ struct NodeOverviewView: View {
 
             HStack(spacing: 10) {
                 if node.capabilities.supportsVnStat {
-                    ToolActionButton(title: "流量统计", subtitle: "vnStat", icon: "chart.bar.xaxis", color: .blue) {
+                    ToolActionButton(title: "流量统计", subtitle: "vnStat", icon: "chart.bar.xaxis", color: Color(hex: "#3B82F6")) {
                         activeToolSheet = .vnstat
                     }
                 }
                 if node.capabilities.supportsProcesses {
-                    ToolActionButton(title: "进程管理", subtitle: "\(node.metrics.processCount) 运行中", icon: "list.bullet.rectangle", color: .purple) {
+                    ToolActionButton(title: "进程管理", subtitle: "\(node.metrics.processCount) 运行中", icon: "list.bullet.rectangle", color: Color(hex: "#8B5CF6")) {
                         activeToolSheet = .processes
                     }
                 }
                 if node.capabilities.supportsDocker && node.osKind != .windows {
-                    ToolActionButton(title: "Docker", subtitle: "容器 / Compose", icon: "shippingbox.fill", color: .cyan) {
+                    ToolActionButton(title: "Docker", subtitle: "容器 / Compose", icon: "shippingbox.fill", color: Color(hex: "#06B6D4")) {
                         activeToolSheet = .docker
                     }
                 }
             }
         }
-        .padding(16)
+        .padding(14)
         .monitoCard(cornerRadius: 22, isGlass: appState.appearance.enableLiquidGlass)
     }
 }
 
 // MARK: - Helper Subviews
 
-private struct InfoFieldRow: View {
+private struct InfoSubPill: View {
+    @Environment(\.colorScheme) private var colorScheme
     let icon: String
     let label: String
     let value: String
@@ -350,24 +403,25 @@ private struct InfoFieldRow: View {
         HStack(spacing: 8) {
             if let customIcon {
                 customIcon
-                    .frame(width: 22)
+                    .frame(width: 20)
             } else {
                 Image(systemName: icon)
                     .font(.caption)
                     .foregroundStyle(iconColor)
-                    .frame(width: 22)
+                    .frame(width: 20)
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text(label)
-                    .font(.caption2)
+                    .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 4) {
                     Text(value)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                     if let trailingNote {
+                        Spacer(minLength: 2)
                         Text(trailingNote)
-                            .font(.caption2)
+                            .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -376,7 +430,14 @@ private struct InfoFieldRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color(.tertiarySystemGroupedBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(colorScheme == .dark ? Color(.tertiarySystemGroupedBackground) : Color(hex: "#F8F9FB"))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.04), lineWidth: 0.7)
+                )
+        )
     }
 }
 
@@ -397,7 +458,7 @@ private struct SparklineView: View {
                 x: .value("T", s.timestamp),
                 y: .value("V", s.value)
             )
-            .foregroundStyle(LinearGradient(colors: [color.opacity(0.22), color.opacity(0.01)], startPoint: .top, endPoint: .bottom))
+            .foregroundStyle(LinearGradient(colors: [color.opacity(0.18), color.opacity(0.0)], startPoint: .top, endPoint: .bottom))
         }
         .chartXAxis(.hidden)
         .chartYAxis(.hidden)
@@ -447,7 +508,7 @@ private struct PingTaskCard: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(task.latestMs >= 0 ? "\(task.latestMs) ms" : "超时")
                         .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(task.latestMs < 120 ? .green : .orange)
+                        .foregroundStyle(task.latestMs < 120 ? Color(hex: "#16A34A") : .orange)
                     Text(String(format: "平均 %dms · 丢包 %.1f%%", task.avgMs, task.lossPercent))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -456,7 +517,7 @@ private struct PingTaskCard: View {
             if !task.history.isEmpty {
                 Chart(task.history.filter { $0.latencyMs >= 0 }) { pt in
                     LineMark(x: .value("T", pt.time), y: .value("ms", pt.latencyMs))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(hex: "#3B82F6"))
                         .interpolationMethod(.catmullRom)
                 }
                 .chartXAxis(.hidden)

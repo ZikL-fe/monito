@@ -41,7 +41,7 @@ struct NodeDetailContainerView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Color(.systemGroupedBackground)
+            Color.monitoCanvasBackground
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
