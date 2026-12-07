@@ -11,32 +11,59 @@ struct RemoteTerminalView: View {
     @State private var isCtrlActive = false
     @State private var isShowingSnippets = false
     @State private var errorMessage: String?
+    @State private var isConnecting = false
+    @State private var isCancelling = false
+    @State private var connectTask: Task<Void, Never>?
+    @State private var connectGeneration = UUID()
+
+    private var canCancelOrDisconnect: Bool {
+        guard !isCancelling else { return false }
+        if isConnecting { return true }
+        guard let session else { return false }
+        switch session.state {
+        case .closed, .failed:
+            return false
+        case .connecting, .reconnecting, .connected, .suspended:
+            return true
+        }
+    }
+
+    private var isConnectingState: Bool {
+        if isConnecting { return true }
+        guard let session else { return false }
+        switch session.state {
+        case .connecting, .reconnecting:
+            return true
+        default:
+            return false
+        }
+    }
 
     var body: some View {
         VStack(spacing: 8) {
             // Top Floating Controls (Matches Poster 4)
             HStack(spacing: 10) {
                 Button {
-                    Task {
-                        if let id = session?.id {
-                            await appState.closeTerminal(id: id)
-                            session = nil
-                        }
-                    }
+                    cancelOrDisconnect()
                 } label: {
-                    Text("断开")
+                    Text(isConnectingState ? "取消" : "断开")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.red)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .monitoPillGlass()
                 }
-                .disabled(session == nil)
+                .disabled(!canCancelOrDisconnect)
 
                 if appState.terminalSessions.count > 1 {
                     Menu {
                         ForEach(appState.terminalSessions) { s in
                             Button {
+                                connectTask?.cancel()
+                                connectTask = nil
+                                connectGeneration = UUID()
+                                isConnecting = false
+                                errorMessage = nil
                                 session = s
                                 appState.activeTerminalSessionID = s.id
                             } label: {
@@ -77,7 +104,7 @@ struct RemoteTerminalView: View {
                         .padding(.vertical, 8)
                         .monitoPillGlass()
                 }
-                .disabled(session == nil)
+                .disabled(session == nil || isConnectingState || isCancelling)
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
@@ -92,29 +119,22 @@ struct RemoteTerminalView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     Button("重新连接") {
-                        Task { await connectSession() }
+                        startConnect()
                     }
                     .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding()
+            } else if isConnecting || session == nil {
+                connectingPlaceholderView
             } else if let session {
-                SwiftTermRepresentable(session: session, bridge: terminalController)
-                    .background(Color(uiColor: UIColor { trait in
-                        trait.userInterfaceStyle == .dark
-                            ? UIColor(red: 0.09, green: 0.11, blue: 0.10, alpha: 1.0)
-                            : UIColor(red: 0.945, green: 0.968, blue: 0.948, alpha: 1.0)
-                    }))
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .padding(.horizontal, 12)
-            } else {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("正在建立安全终端通道...")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                SessionTerminalContentView(
+                    session: session,
+                    bridge: terminalController,
+                    isCancelling: isCancelling,
+                    onCancel: { cancelOrDisconnect() },
+                    onReconnect: { startConnect() }
+                )
             }
 
             // Bottom Floating Accessory Keyboard Toolbar (Matches Poster 4)
@@ -122,8 +142,13 @@ struct RemoteTerminalView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 76)
         }
-        .task {
-            await connectSession()
+        .onAppear {
+            if session == nil && !isConnecting && errorMessage == nil {
+                startConnect()
+            }
+        }
+        .onDisappear {
+            handleDisappear()
         }
         .sheet(isPresented: $isShowingSnippets) {
             TerminalSnippetsSheet(currentNode: node) { command in
@@ -206,13 +231,146 @@ struct RemoteTerminalView: View {
         .buttonStyle(.plain)
     }
 
-    private func connectSession() async {
+    private var connectingPlaceholderView: some View {
+        VStack(spacing: 14) {
+            ProgressView()
+            Text("正在建立安全终端通道...")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Button(role: .cancel) {
+                cancelOrDisconnect()
+            } label: {
+                Text(isCancelling ? "正在取消..." : "取消连接")
+            }
+            .buttonStyle(.bordered)
+            .disabled(isCancelling)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func startConnect() {
+        connectTask?.cancel()
+        let generation = UUID()
+        connectGeneration = generation
+        isConnecting = true
+        isCancelling = false
         errorMessage = nil
+
+        connectTask = Task { @MainActor in
+            await connectSession(generation: generation)
+        }
+    }
+
+    private func connectSession(generation: UUID) async {
         do {
-            let s = try await appState.openOrFocusTerminal(for: node, cols: terminalController.currentCols, rows: terminalController.currentRows)
+            let s = try await appState.openOrFocusTerminal(
+                for: node,
+                cols: terminalController.currentCols,
+                rows: terminalController.currentRows
+            )
+            if Task.isCancelled || connectGeneration != generation {
+                if !s.state.isActive || s.state == .connecting || s.state == .reconnecting {
+                    await appState.closeTerminal(id: s.id)
+                }
+                return
+            }
             session = s
+            isConnecting = false
+            connectTask = nil
+            if case .failed(let msg) = s.state {
+                errorMessage = msg
+            }
+        } catch is CancellationError {
+            guard connectGeneration == generation else { return }
+            isConnecting = false
+            connectTask = nil
+            await cleanupOrphanedConnectingSessions()
+            if errorMessage == nil {
+                errorMessage = "已取消连接"
+            }
         } catch {
+            guard connectGeneration == generation else { return }
+            isConnecting = false
+            connectTask = nil
+            await cleanupOrphanedConnectingSessions()
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func cancelOrDisconnect() {
+        guard !isCancelling else { return }
+        let wasConnecting = isConnectingState
+        let currentSessionID = session?.id
+        let matchingConnectingIDs = appState.terminalSessions
+            .filter { candidate in
+                guard candidate.node.id == node.id else { return false }
+                switch candidate.state {
+                case .connecting, .reconnecting:
+                    return true
+                default:
+                    return false
+                }
+            }
+            .map(\.id)
+
+        guard wasConnecting || currentSessionID != nil || !matchingConnectingIDs.isEmpty else {
+            return
+        }
+
+        isCancelling = true
+        connectGeneration = UUID()
+        let inFlightTask = connectTask
+        connectTask = nil
+        inFlightTask?.cancel()
+
+        session = nil
+        isConnecting = false
+        errorMessage = wasConnecting ? "已取消连接" : "已断开连接"
+
+        var targetIDs: [String] = []
+        if let currentSessionID {
+            targetIDs.append(currentSessionID)
+        }
+        for id in matchingConnectingIDs where !targetIDs.contains(id) {
+            targetIDs.append(id)
+        }
+
+        Task { @MainActor in
+            defer { isCancelling = false }
+            for id in targetIDs {
+                await appState.closeTerminal(id: id)
+            }
+        }
+    }
+
+    private func handleDisappear() {
+        let inFlightTask = connectTask
+        connectTask = nil
+        inFlightTask?.cancel()
+
+        if isConnecting {
+            connectGeneration = UUID()
+            isConnecting = false
+            Task { @MainActor in
+                await cleanupOrphanedConnectingSessions()
+            }
+        }
+    }
+
+    private func cleanupOrphanedConnectingSessions() async {
+        let staleIDs = appState.terminalSessions
+            .filter { candidate in
+                guard candidate.node.id == node.id else { return false }
+                switch candidate.state {
+                case .connecting, .reconnecting, .closed, .failed:
+                    return true
+                case .connected, .suspended:
+                    return false
+                }
+            }
+            .map(\.id)
+        for id in staleIDs {
+            await appState.closeTerminal(id: id)
         }
     }
 
@@ -247,7 +405,7 @@ final class TerminalViewControllerBridge {
     }
 
     func toggleKeyboard() {
-        guard let tv = terminalView else { return }
+        guard let tv = terminalView, tv.window != nil else { return }
         if tv.isFirstResponder {
             _ = tv.resignFirstResponder()
         } else {
@@ -263,6 +421,75 @@ final class TerminalViewControllerBridge {
             let term = tv.getTerminal()
             let data = term.getBufferAsData(kind: .normal, encoding: .utf8)
             UIPasteboard.general.string = String(data: data, encoding: .utf8) ?? ""
+        }
+    }
+}
+
+private struct SessionTerminalContentView: View {
+    @ObservedObject var session: TerminalSessionContainer
+    let bridge: TerminalViewControllerBridge
+    let isCancelling: Bool
+    let onCancel: () -> Void
+    let onReconnect: () -> Void
+
+    var body: some View {
+        switch session.state {
+        case .connecting, .reconnecting:
+            VStack(spacing: 14) {
+                ProgressView()
+                Text("正在建立安全终端通道...")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button(role: .cancel) {
+                    onCancel()
+                } label: {
+                    Text(isCancelling ? "正在取消..." : "取消连接")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isCancelling)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .failed(let message):
+            VStack(spacing: 12) {
+                Image(systemName: "terminal")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("重新连接") {
+                    onReconnect()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding()
+        case .closed(let reason):
+            VStack(spacing: 12) {
+                Image(systemName: "terminal")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text(reason ?? "终端会话已断开")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("重新连接") {
+                    onReconnect()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding()
+        case .connected, .suspended:
+            SwiftTermRepresentable(session: session, bridge: bridge)
+                .background(Color(uiColor: UIColor { trait in
+                    trait.userInterfaceStyle == .dark
+                        ? UIColor(red: 0.09, green: 0.11, blue: 0.10, alpha: 1.0)
+                        : UIColor(red: 0.945, green: 0.968, blue: 0.948, alpha: 1.0)
+                }))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .padding(.horizontal, 12)
         }
     }
 }
@@ -290,7 +517,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         session.onLiveBytes = { [weak tv] data in
             tv?.feed(byteArray: ArraySlice(data))
         }
-        DispatchQueue.main.async {
+        Task { @MainActor [weak tv, weak bridge] in
+            guard let tv, tv.window != nil, bridge?.terminalView === tv else { return }
             _ = tv.becomeFirstResponder()
         }
         return tv
@@ -298,8 +526,27 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: TerminalView, context: Context) {
         bridge.terminalView = uiView
+        if context.coordinator.currentSession.id != session.id {
+            context.coordinator.currentSession.onLiveBytes = nil
+            context.coordinator.updateSession(session)
+            if !session.transcriptBuffer.isEmpty {
+                uiView.feed(byteArray: ArraySlice(session.transcriptBuffer))
+            }
+        }
         session.onLiveBytes = { [weak uiView] data in
             uiView?.feed(byteArray: ArraySlice(data))
+        }
+    }
+
+    static func dismantleUIView(_ uiView: TerminalView, coordinator: Coordinator) {
+        coordinator.markDismantled()
+        if coordinator.bridge.terminalView === uiView {
+            coordinator.bridge.terminalView = nil
+        }
+        coordinator.currentSession.onLiveBytes = nil
+        uiView.terminalDelegate = nil
+        if uiView.isFirstResponder {
+            _ = uiView.resignFirstResponder()
         }
     }
 
@@ -308,21 +555,50 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, TerminalViewDelegate {
-        let session: TerminalSessionContainer
+        private let lock = NSLock()
+        private var _session: TerminalSessionContainer
+        private var _isDismantled = false
         let bridge: TerminalViewControllerBridge
 
         init(session: TerminalSessionContainer, bridge: TerminalViewControllerBridge) {
-            self.session = session
+            self._session = session
             self.bridge = bridge
         }
 
+        var currentSession: TerminalSessionContainer {
+            lock.lock()
+            defer { lock.unlock() }
+            return _session
+        }
+
+        var isDismantled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _isDismantled
+        }
+
+        func updateSession(_ session: TerminalSessionContainer) {
+            lock.lock()
+            _session = session
+            lock.unlock()
+        }
+
+        func markDismantled() {
+            lock.lock()
+            _isDismantled = true
+            lock.unlock()
+        }
+
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+            guard !isDismantled, newCols > 0, newRows > 0 else { return }
+            let targetSession = currentSession
+            let targetBridge = bridge
             Task { @MainActor in
-                bridge.currentCols = newCols
-                bridge.currentRows = newRows
+                targetBridge.currentCols = newCols
+                targetBridge.currentRows = newRows
             }
             Task {
-                try? await session.transport.resize(cols: newCols, rows: newRows)
+                try? await targetSession.transport.resize(cols: newCols, rows: newRows)
             }
         }
 
@@ -330,9 +606,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
 
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            guard !isDismantled else { return }
+            let transport = currentSession.transport
             let payload = Data(data)
             Task {
-                try? await session.transport.sendInput(payload)
+                try? await transport.sendInput(payload)
             }
         }
 
