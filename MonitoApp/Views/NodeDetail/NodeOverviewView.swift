@@ -657,18 +657,19 @@ struct NodeOverviewView: View {
 
     // MARK: - 5. Live Upload / Download Speed Chart (IMG_0151)
 
-    private struct IndexedNetSample: Identifiable {
-        let index: Int
+    struct NetSpeedChartSample: Identifiable, Equatable {
+        let timestamp: Date
         let down: Double
         let up: Double
-        var id: Int { index }
+        var id: Date { timestamp }
     }
 
     private var networkRateChartCard: some View {
         let samples = Self.normalizedNetSamples(
             node.netHistory,
             currentDown: node.metrics.netDownBps,
-            currentUp: node.metrics.netUpBps
+            currentUp: node.metrics.netUpBps,
+            fallbackTimestamp: node.metrics.updatedAt
         )
         let peakRate = samples.map { max($0.down, $0.up) }.max() ?? 0
         let chartCeiling = Self.niceSpeedCeiling(for: peakRate)
@@ -678,6 +679,11 @@ struct NodeOverviewView: View {
             chartCeiling * 0.75,
             chartCeiling
         ]
+        let minDate = samples.first?.timestamp ?? node.metrics.updatedAt
+        let maxDate = samples.last?.timestamp ?? minDate.addingTimeInterval(2.5)
+        let xDomain: ClosedRange<Date> = minDate < maxDate
+            ? minDate...maxDate
+            : minDate...minDate.addingTimeInterval(2.5)
 
         return VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
@@ -700,7 +706,7 @@ struct NodeOverviewView: View {
 
                 ForEach(samples) { s in
                     AreaMark(
-                        x: .value("Index", s.index),
+                        x: .value("Time", s.timestamp),
                         yStart: .value("Zero", 0),
                         yEnd: .value("Download", s.down),
                         series: .value("Series", "下载")
@@ -712,19 +718,19 @@ struct NodeOverviewView: View {
                             endPoint: .bottom
                         )
                     )
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
 
                     LineMark(
-                        x: .value("Index", s.index),
+                        x: .value("Time", s.timestamp),
                         y: .value("Download", s.down),
                         series: .value("Series", "下载")
                     )
                     .foregroundStyle(Color(hex: "#60A5FA"))
                     .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
 
                     AreaMark(
-                        x: .value("Index", s.index),
+                        x: .value("Time", s.timestamp),
                         yStart: .value("Zero", 0),
                         yEnd: .value("Upload", s.up),
                         series: .value("Series", "上传")
@@ -736,20 +742,20 @@ struct NodeOverviewView: View {
                             endPoint: .bottom
                         )
                     )
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
 
                     LineMark(
-                        x: .value("Index", s.index),
+                        x: .value("Time", s.timestamp),
                         y: .value("Upload", s.up),
                         series: .value("Series", "上传")
                     )
                     .foregroundStyle(Color(hex: "#34D399"))
                     .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
                 }
             }
             .chartLegend(.hidden)
-            .chartXScale(domain: 0...max(1, samples.count - 1))
+            .chartXScale(domain: xDomain)
             .chartYScale(domain: 0...(chartCeiling * 1.14))
             .chartYAxis {
                 AxisMarks(preset: .inset, position: .leading, values: yMarks) { value in
@@ -770,6 +776,7 @@ struct NodeOverviewView: View {
             .chartPlotStyle { plotArea in
                 plotArea.clipped()
             }
+            .transaction { $0.animation = nil }
             .frame(height: 174)
         }
         .padding(14)
@@ -1050,46 +1057,40 @@ struct NodeOverviewView: View {
         }
     }
 
-    private static func normalizedNetSamples(
+    static func normalizedNetSamples(
         _ raw: [MetricSample],
         currentDown: Int64,
         currentUp: Int64,
-        maxPoints: Int = 48
-    ) -> [IndexedNetSample] {
-        var sorted = raw.sorted { $0.timestamp < $1.timestamp }
+        fallbackTimestamp: Date = Date(),
+        maxPoints: Int = KomariAdapter.realtimeHistoryLimit
+    ) -> [NetSpeedChartSample] {
+        let sorted = KomariAdapter.deduplicatedSortedFIFO(raw, maxCount: max(1, maxPoints))
         if sorted.isEmpty {
             let d = Double(max(0, currentDown))
             let u = Double(max(0, currentUp))
             return [
-                IndexedNetSample(index: 0, down: d, up: u),
-                IndexedNetSample(index: 1, down: d, up: u)
+                NetSpeedChartSample(timestamp: fallbackTimestamp.addingTimeInterval(-2.5), down: d, up: u),
+                NetSpeedChartSample(timestamp: fallbackTimestamp, down: d, up: u)
             ]
         }
         if sorted.count == 1, let only = sorted.first {
             let d = max(0, only.value)
             let u = max(0, only.secondaryValue ?? 0)
             return [
-                IndexedNetSample(index: 0, down: d, up: u),
-                IndexedNetSample(index: 1, down: d, up: u)
+                NetSpeedChartSample(timestamp: only.timestamp.addingTimeInterval(-2.5), down: d, up: u),
+                NetSpeedChartSample(timestamp: only.timestamp, down: d, up: u)
             ]
         }
-        if sorted.count > maxPoints {
-            let step = Double(sorted.count - 1) / Double(maxPoints - 1)
-            sorted = (0..<maxPoints).map { i in
-                let idx = min(sorted.count - 1, Int((Double(i) * step).rounded()))
-                return sorted[idx]
-            }
-        }
-        return sorted.enumerated().map { idx, sample in
-            IndexedNetSample(
-                index: idx,
+        return sorted.map { sample in
+            NetSpeedChartSample(
+                timestamp: sample.timestamp,
                 down: max(0, sample.value),
                 up: max(0, sample.secondaryValue ?? 0)
             )
         }
     }
 
-    private static func niceSpeedCeiling(for peakRate: Double) -> Double {
+    static func niceSpeedCeiling(for peakRate: Double) -> Double {
         let target = max(4096.0, peakRate * 1.15)
         var unit = 1024.0 // 1 KB/s
         while target > unit * 1024.0 {
@@ -1102,7 +1103,7 @@ struct NodeOverviewView: View {
     }
 
     private static func chartSamples(_ raw: [MetricSample], fallback: [MetricSample]) -> [MetricSample] {
-        let base = (raw.isEmpty ? fallback : raw).sorted { $0.timestamp < $1.timestamp }
+        let base = KomariAdapter.deduplicatedSortedFIFO(raw.isEmpty ? fallback : raw, maxCount: KomariAdapter.realtimeHistoryLimit)
         if base.count == 1, let only = base.first {
             let earlier = MetricSample(
                 timestamp: only.timestamp.addingTimeInterval(-5),
@@ -1348,28 +1349,34 @@ private struct SparklineView: View {
     let color: Color
     let maxY: Double?
 
+    private var xDomain: ClosedRange<Date> {
+        let minDate = samples.first?.timestamp ?? Date()
+        let maxDate = samples.last?.timestamp ?? minDate.addingTimeInterval(5)
+        return minDate < maxDate ? minDate...maxDate : minDate...minDate.addingTimeInterval(5)
+    }
+
     var body: some View {
-        let indexed = Array(samples.enumerated())
-        Chart(indexed, id: \.offset) { idx, s in
+        Chart(samples, id: \.timestamp) { s in
             AreaMark(
-                x: .value("I", idx),
+                x: .value("T", s.timestamp),
                 yStart: .value("Zero", 0),
                 yEnd: .value("V", max(0, s.value))
             )
             .foregroundStyle(LinearGradient(colors: [color.opacity(0.22), color.opacity(0.0)], startPoint: .top, endPoint: .bottom))
-            .interpolationMethod(.monotone)
+            .interpolationMethod(.linear)
             LineMark(
-                x: .value("I", idx),
+                x: .value("T", s.timestamp),
                 y: .value("V", max(0, s.value))
             )
             .foregroundStyle(color)
             .lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-            .interpolationMethod(.monotone)
+            .interpolationMethod(.linear)
         }
-        .chartXScale(domain: 0...max(1, indexed.count - 1))
+        .chartXScale(domain: xDomain)
         .chartXAxis(.hidden)
         .chartYAxis(.hidden)
         .chartPlotStyle { $0.clipped() }
+        .transaction { $0.animation = nil }
         .if(maxY != nil) { view in
             view.chartYScale(domain: 0...(maxY ?? 100))
         }
@@ -1382,28 +1389,34 @@ private struct DualSparklineView: View {
     let secondaryColor: Color
     let maxY: Double
 
+    private var xDomain: ClosedRange<Date> {
+        let minDate = samples.first?.timestamp ?? Date()
+        let maxDate = samples.last?.timestamp ?? minDate.addingTimeInterval(5)
+        return minDate < maxDate ? minDate...maxDate : minDate...minDate.addingTimeInterval(5)
+    }
+
     var body: some View {
-        let indexed = Array(samples.enumerated())
         Chart {
-            ForEach(indexed, id: \.offset) { idx, s in
-                LineMark(x: .value("I", idx), y: .value("P", max(0, s.value)), series: .value("S", "1"))
+            ForEach(samples, id: \.timestamp) { s in
+                LineMark(x: .value("T", s.timestamp), y: .value("P", max(0, s.value)), series: .value("S", "1"))
                     .foregroundStyle(primaryColor)
                     .lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
                 if let sec = s.secondaryValue {
-                    LineMark(x: .value("I", idx), y: .value("S", max(0, sec)), series: .value("S", "2"))
+                    LineMark(x: .value("T", s.timestamp), y: .value("S", max(0, sec)), series: .value("S", "2"))
                         .foregroundStyle(secondaryColor)
                         .lineStyle(StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                        .interpolationMethod(.monotone)
+                        .interpolationMethod(.linear)
                 }
             }
         }
         .chartLegend(.hidden)
-        .chartXScale(domain: 0...max(1, indexed.count - 1))
+        .chartXScale(domain: xDomain)
         .chartXAxis(.hidden)
         .chartYAxis(.hidden)
         .chartYScale(domain: 0...maxY)
         .chartPlotStyle { $0.clipped() }
+        .transaction { $0.animation = nil }
     }
 }
 
@@ -1413,33 +1426,39 @@ private struct TriSparklineView: View {
     let secondaryColor: Color
     let tertiaryColor: Color
 
+    private var xDomain: ClosedRange<Date> {
+        let minDate = samples.first?.timestamp ?? Date()
+        let maxDate = samples.last?.timestamp ?? minDate.addingTimeInterval(5)
+        return minDate < maxDate ? minDate...maxDate : minDate...minDate.addingTimeInterval(5)
+    }
+
     var body: some View {
-        let indexed = Array(samples.enumerated())
         Chart {
-            ForEach(indexed, id: \.offset) { idx, s in
-                LineMark(x: .value("I", idx), y: .value("V1", max(0, s.value)), series: .value("S", "TCP"))
+            ForEach(samples, id: \.timestamp) { s in
+                LineMark(x: .value("T", s.timestamp), y: .value("V1", max(0, s.value)), series: .value("S", "TCP"))
                     .foregroundStyle(primaryColor)
                     .lineStyle(StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
                 if let sec = s.secondaryValue {
-                    LineMark(x: .value("I", idx), y: .value("V2", max(0, sec)), series: .value("S", "UDP"))
+                    LineMark(x: .value("T", s.timestamp), y: .value("V2", max(0, sec)), series: .value("S", "UDP"))
                         .foregroundStyle(secondaryColor)
                         .lineStyle(StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                        .interpolationMethod(.monotone)
+                        .interpolationMethod(.linear)
                 }
                 if let ter = s.tertiaryValue {
-                    LineMark(x: .value("I", idx), y: .value("V3", max(0, ter)), series: .value("S", "Proc"))
+                    LineMark(x: .value("T", s.timestamp), y: .value("V3", max(0, ter)), series: .value("S", "Proc"))
                         .foregroundStyle(tertiaryColor)
                         .lineStyle(StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                        .interpolationMethod(.monotone)
+                        .interpolationMethod(.linear)
                 }
             }
         }
         .chartLegend(.hidden)
-        .chartXScale(domain: 0...max(1, indexed.count - 1))
+        .chartXScale(domain: xDomain)
         .chartXAxis(.hidden)
         .chartYAxis(.hidden)
         .chartPlotStyle { $0.clipped() }
+        .transaction { $0.animation = nil }
     }
 }
 

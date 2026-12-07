@@ -481,7 +481,9 @@ public final class AppState: ObservableObject {
         initialTelemetryPanelIDs.contains(panelID)
     }
 
-    public func applyDetailedNode(_ detailed: ServerNode) {
+    public static let realtimeHistoryLimit = 90
+
+    public func applyDetailedNode(_ detailed: ServerNode, seedHistories: Bool = false) {
         guard var list = nodesByPanel[detailed.panelId],
               let idx = list.firstIndex(where: { $0.id == detailed.id }) else {
             return
@@ -494,10 +496,26 @@ public final class AppState: ObservableObject {
                 current.metrics.latencyMs = existingLatency
             }
         }
-        current.cpuHistory = Self.mergeSamples(historical: detailed.cpuHistory, live: current.cpuHistory, maxCount: 90)
-        current.ramHistory = Self.mergeSamples(historical: detailed.ramHistory, live: current.ramHistory, maxCount: 90)
-        current.netHistory = Self.mergeSamples(historical: detailed.netHistory, live: current.netHistory, maxCount: 90)
-        current.connHistory = Self.mergeSamples(historical: detailed.connHistory, live: current.connHistory, maxCount: 90)
+        if seedHistories {
+            current.cpuHistory = Self.mergeSamples(historical: detailed.cpuHistory, live: current.cpuHistory, maxCount: Self.realtimeHistoryLimit)
+            current.ramHistory = Self.mergeSamples(historical: detailed.ramHistory, live: current.ramHistory, maxCount: Self.realtimeHistoryLimit)
+            current.netHistory = Self.mergeSamples(historical: detailed.netHistory, live: current.netHistory, maxCount: Self.realtimeHistoryLimit)
+            current.connHistory = Self.mergeSamples(historical: detailed.connHistory, live: current.connHistory, maxCount: Self.realtimeHistoryLimit)
+        } else {
+            // Preserve live WS histories on background detail polls; only seed if currently empty.
+            if current.cpuHistory.isEmpty && !detailed.cpuHistory.isEmpty {
+                current.cpuHistory = Self.mergeSamples(historical: detailed.cpuHistory, live: [], maxCount: Self.realtimeHistoryLimit)
+            }
+            if current.ramHistory.isEmpty && !detailed.ramHistory.isEmpty {
+                current.ramHistory = Self.mergeSamples(historical: detailed.ramHistory, live: [], maxCount: Self.realtimeHistoryLimit)
+            }
+            if current.netHistory.isEmpty && !detailed.netHistory.isEmpty {
+                current.netHistory = Self.mergeSamples(historical: detailed.netHistory, live: [], maxCount: Self.realtimeHistoryLimit)
+            }
+            if current.connHistory.isEmpty && !detailed.connHistory.isEmpty {
+                current.connHistory = Self.mergeSamples(historical: detailed.connHistory, live: [], maxCount: Self.realtimeHistoryLimit)
+            }
+        }
         if !detailed.pingTasks.isEmpty {
             current.pingTasks = Self.mergePingTaskLists(existing: current.pingTasks, incoming: detailed.pingTasks, preferIncomingStats: true)
         }
@@ -519,7 +537,7 @@ public final class AppState: ObservableObject {
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         let current = latestNode(for: node)
         if let fetched = try? await adapter.fetchNodeDetail(node: current, secrets: secrets) {
-            applyDetailedNode(fetched)
+            applyDetailedNode(fetched, seedHistories: true)
             return latestNode(for: fetched)
         }
         return current
@@ -592,37 +610,25 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public static func mergeSamples(historical: [MetricSample], live: [MetricSample], maxCount: Int = 90) -> [MetricSample] {
-        guard !historical.isEmpty else { return Array(live.suffix(maxCount)) }
-        guard !live.isEmpty else { return Array(historical.suffix(maxCount)) }
-        var result = historical.sorted { $0.timestamp < $1.timestamp }
-        let sortedLive = live.sorted { $0.timestamp < $1.timestamp }
+    public static func mergeSamples(
+        historical: [MetricSample],
+        live: [MetricSample],
+        maxCount: Int = realtimeHistoryLimit
+    ) -> [MetricSample] {
+        guard maxCount > 0 else { return [] }
+        let combined = (historical + live).sorted { $0.timestamp < $1.timestamp }
+        guard !combined.isEmpty else { return [] }
 
-        // If `live` has a subset/rolling window (e.g. WS ticks), append any newly added tail sample
-        // without dropping points if the server clock is ahead of device clock.
-        if let firstLive = sortedLive.first, let lastHist = result.last {
-            if firstLive.timestamp > lastHist.timestamp {
-                result.append(contentsOf: sortedLive)
+        var deduped: [MetricSample] = []
+        deduped.reserveCapacity(min(combined.count, maxCount))
+        for sample in combined {
+            if let last = deduped.last, last.timestamp == sample.timestamp {
+                deduped[deduped.count - 1] = sample
             } else {
-                let newer = sortedLive.filter { $0.timestamp > lastHist.timestamp.addingTimeInterval(0.5) }
-                if !newer.isEmpty {
-                    result.append(contentsOf: newer)
-                } else if let tail = sortedLive.last {
-                    let isDuplicate = abs(tail.value - lastHist.value) < 0.0001
-                        && tail.secondaryValue == lastHist.secondaryValue
-                        && tail.tertiaryValue == lastHist.tertiaryValue
-                        && abs(tail.timestamp.timeIntervalSince(lastHist.timestamp)) < 2.0
-                    if !isDuplicate {
-                        var adjusted = tail
-                        if adjusted.timestamp <= lastHist.timestamp {
-                            adjusted.timestamp = lastHist.timestamp.addingTimeInterval(2.5)
-                        }
-                        result.append(adjusted)
-                    }
-                }
+                deduped.append(sample)
             }
         }
-        return Array(result.suffix(maxCount))
+        return Array(deduped.suffix(maxCount))
     }
 
     private func mergeIncomingNodes(_ incoming: [ServerNode], into panelID: UUID) -> [ServerNode] {
@@ -635,49 +641,49 @@ public final class AppState: ObservableObject {
             }
             guard let prev = existingByID[newNode.id] else { return merged }
 
-            // Preserve or grow metric histories when polling/refreshing replaces snapshots
+            // Pure timestamp-deduplicated FIFO append for live metric histories
             if merged.cpuHistory.isEmpty {
                 var arr = prev.cpuHistory
                 let ts = merged.metrics.updatedAt
-                if arr.last?.timestamp != ts {
+                if arr.last.map({ ts > $0.timestamp }) ?? true {
                     arr.append(MetricSample(timestamp: ts, value: merged.metrics.cpuPercent))
                 }
-                merged.cpuHistory = Array(arr.suffix(90))
+                merged.cpuHistory = Array(arr.suffix(Self.realtimeHistoryLimit))
             } else {
-                merged.cpuHistory = Self.mergeSamples(historical: prev.cpuHistory, live: merged.cpuHistory, maxCount: 90)
+                merged.cpuHistory = Self.mergeSamples(historical: prev.cpuHistory, live: merged.cpuHistory, maxCount: Self.realtimeHistoryLimit)
             }
 
             if merged.ramHistory.isEmpty {
                 var arr = prev.ramHistory
                 let ts = merged.metrics.updatedAt
-                if arr.last?.timestamp != ts {
+                if arr.last.map({ ts > $0.timestamp }) ?? true {
                     arr.append(MetricSample(timestamp: ts, value: merged.metrics.ramPercent, secondaryValue: merged.metrics.swapPercent))
                 }
-                merged.ramHistory = Array(arr.suffix(90))
+                merged.ramHistory = Array(arr.suffix(Self.realtimeHistoryLimit))
             } else {
-                merged.ramHistory = Self.mergeSamples(historical: prev.ramHistory, live: merged.ramHistory, maxCount: 90)
+                merged.ramHistory = Self.mergeSamples(historical: prev.ramHistory, live: merged.ramHistory, maxCount: Self.realtimeHistoryLimit)
             }
 
             if merged.netHistory.isEmpty {
                 var arr = prev.netHistory
                 let ts = merged.metrics.updatedAt
-                if arr.last?.timestamp != ts {
+                if arr.last.map({ ts > $0.timestamp }) ?? true {
                     arr.append(MetricSample(timestamp: ts, value: Double(merged.metrics.netDownBps), secondaryValue: Double(merged.metrics.netUpBps)))
                 }
-                merged.netHistory = Array(arr.suffix(90))
+                merged.netHistory = Array(arr.suffix(Self.realtimeHistoryLimit))
             } else {
-                merged.netHistory = Self.mergeSamples(historical: prev.netHistory, live: merged.netHistory, maxCount: 90)
+                merged.netHistory = Self.mergeSamples(historical: prev.netHistory, live: merged.netHistory, maxCount: Self.realtimeHistoryLimit)
             }
 
             if merged.connHistory.isEmpty {
                 var arr = prev.connHistory
                 let ts = merged.metrics.updatedAt
-                if arr.last?.timestamp != ts {
+                if arr.last.map({ ts > $0.timestamp }) ?? true {
                     arr.append(MetricSample(timestamp: ts, value: Double(merged.metrics.tcpConnections), secondaryValue: Double(merged.metrics.udpConnections), tertiaryValue: Double(merged.metrics.processCount)))
                 }
-                merged.connHistory = Array(arr.suffix(90))
+                merged.connHistory = Array(arr.suffix(Self.realtimeHistoryLimit))
             } else {
-                merged.connHistory = Self.mergeSamples(historical: prev.connHistory, live: merged.connHistory, maxCount: 90)
+                merged.connHistory = Self.mergeSamples(historical: prev.connHistory, live: merged.connHistory, maxCount: Self.realtimeHistoryLimit)
             }
 
             // Preserve ping task history & latency if incoming snapshot lacks it

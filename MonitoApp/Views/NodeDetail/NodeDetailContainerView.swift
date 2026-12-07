@@ -107,11 +107,11 @@ struct NodeDetailContainerView: View {
         .navigationBarBackButtonHidden(true)
         .navigationBarHidden(true)
         .task(id: initialNode.id) {
-            await loadDetail(showLoading: node.pingTasks.isEmpty)
+            await loadDetail(showLoading: node.pingTasks.isEmpty, seedHistories: true)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 if Task.isCancelled { break }
-                await loadDetail(showLoading: false)
+                await loadDetail(showLoading: false, seedHistories: false)
             }
         }
     }
@@ -215,10 +215,10 @@ struct NodeDetailContainerView: View {
         if let panel = appState.panels.first(where: { $0.id == initialNode.panelId }) {
             await appState.refreshPanel(panel)
         }
-        await loadDetail(showLoading: false)
+        await loadDetail(showLoading: false, seedHistories: true)
     }
 
-    private func loadDetail(showLoading: Bool) async {
+    private func loadDetail(showLoading: Bool, seedHistories: Bool) async {
         guard let panel = appState.panels.first(where: { $0.id == initialNode.panelId }) else { return }
         if showLoading { isLoadingDetail = true }
         defer { if showLoading { isLoadingDetail = false } }
@@ -230,8 +230,10 @@ struct NodeDetailContainerView: View {
         )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         if let fetched = try? await adapter.fetchNodeDetail(node: liveNode, secrets: secrets) {
-            detailSupplement = fetched
-            appState.applyDetailedNode(fetched)
+            if seedHistories || detailSupplement == nil {
+                detailSupplement = fetched
+            }
+            appState.applyDetailedNode(fetched, seedHistories: seedHistories)
         }
     }
 }

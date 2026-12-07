@@ -58,15 +58,8 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
     }
 
     public func fetchNodeDetail(node: ServerNode, secrets: PanelSecrets?) async throws -> ServerNode {
-        var next = node
-        let now = Date()
-        next.metrics.cpuPercent = max(1.2, min(95, node.metrics.cpuPercent + Double.random(in: -2.2...2.5)))
-        next.metrics.netDownBps = max(1024, node.metrics.netDownBps + Int64.random(in: -8000...9500))
-        next.metrics.netUpBps = max(1024, node.metrics.netUpBps + Int64.random(in: -7000...8500))
-        next.metrics.updatedAt = now
-        next.cpuHistory = Array((node.cpuHistory + [MetricSample(timestamp: now, value: next.metrics.cpuPercent)]).suffix(30))
-        next.netHistory = Array((node.netHistory + [MetricSample(timestamp: now, value: Double(next.metrics.netDownBps), secondaryValue: Double(next.metrics.netUpBps))]).suffix(30))
-        return next
+        // Real-time stream already ticks every 2.5s; do not inject extra random history points on 15s detail polls.
+        node
     }
 
     public func streamRealtimeUpdates(
@@ -81,16 +74,17 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             if Task.isCancelled { return }
             let now = Date()
+            let limit = KomariAdapter.realtimeHistoryLimit
             for idx in nodes.indices where nodes[idx].isOnline {
                 nodes[idx].metrics.cpuPercent = max(1.5, min(92, nodes[idx].metrics.cpuPercent + Double.random(in: -2.8...3.1)))
                 nodes[idx].metrics.netDownBps = max(800, nodes[idx].metrics.netDownBps + Int64.random(in: -9000...12000))
                 nodes[idx].metrics.netUpBps = max(800, nodes[idx].metrics.netUpBps + Int64.random(in: -8000...10000))
                 nodes[idx].metrics.tcpConnections = max(10, nodes[idx].metrics.tcpConnections + Int.random(in: -6...6))
                 nodes[idx].metrics.updatedAt = now
-                nodes[idx].cpuHistory = Array((nodes[idx].cpuHistory + [MetricSample(timestamp: now, value: nodes[idx].metrics.cpuPercent)]).suffix(30))
-                nodes[idx].ramHistory = Array((nodes[idx].ramHistory + [MetricSample(timestamp: now, value: nodes[idx].metrics.ramPercent, secondaryValue: nodes[idx].metrics.swapPercent)]).suffix(30))
-                nodes[idx].netHistory = Array((nodes[idx].netHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.netDownBps), secondaryValue: Double(nodes[idx].metrics.netUpBps))]).suffix(30))
-                nodes[idx].connHistory = Array((nodes[idx].connHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.tcpConnections), secondaryValue: Double(nodes[idx].metrics.udpConnections), tertiaryValue: Double(nodes[idx].metrics.processCount))]).suffix(30))
+                nodes[idx].cpuHistory = Array((nodes[idx].cpuHistory + [MetricSample(timestamp: now, value: nodes[idx].metrics.cpuPercent)]).suffix(limit))
+                nodes[idx].ramHistory = Array((nodes[idx].ramHistory + [MetricSample(timestamp: now, value: nodes[idx].metrics.ramPercent, secondaryValue: nodes[idx].metrics.swapPercent)]).suffix(limit))
+                nodes[idx].netHistory = Array((nodes[idx].netHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.netDownBps), secondaryValue: Double(nodes[idx].metrics.netUpBps))]).suffix(limit))
+                nodes[idx].connHistory = Array((nodes[idx].connHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.tcpConnections), secondaryValue: Double(nodes[idx].metrics.udpConnections), tertiaryValue: Double(nodes[idx].metrics.processCount))]).suffix(limit))
             }
             nodes = applyCustomWeights(to: nodes)
             onUpdate(nodes)

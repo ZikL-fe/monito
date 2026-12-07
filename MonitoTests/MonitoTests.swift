@@ -9,6 +9,7 @@ final class MonitoTests: XCTestCase {
         weight: Int = 0,
         metrics: NodeMetrics = .empty,
         cpuHistory: [MetricSample] = [],
+        netHistory: [MetricSample] = [],
         pingTasks: [PingTaskSummary] = []
     ) -> ServerNode {
         ServerNode(
@@ -38,7 +39,7 @@ final class MonitoTests: XCTestCase {
             billing: BillingAndPlanConfig(),
             cpuHistory: cpuHistory,
             ramHistory: [],
-            netHistory: [],
+            netHistory: netHistory,
             connHistory: [],
             pingTasks: pingTasks,
             capabilities: .full
@@ -230,22 +231,196 @@ final class MonitoTests: XCTestCase {
     }
 
     @MainActor
-    func testAppStateMergeSamplesPreservesHistoryAndHandlesClockSkew() {
-        let now = Date()
+    func testAppStateMergeSamplesDeduplicatesTimestampsAndEnforcesFIFO() {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
         let hist = [
-            MetricSample(timestamp: now.addingTimeInterval(-10), value: 10),
-            MetricSample(timestamp: now.addingTimeInterval(20), value: 20) // server clock +20s ahead
+            MetricSample(timestamp: base, value: 10),
+            MetricSample(timestamp: base.addingTimeInterval(2), value: 20),
+            MetricSample(timestamp: base.addingTimeInterval(4), value: 30)
         ]
-        // Even when live.count >= hist.count under clock skew, new live tail must still be appended
+        // Duplicate timestamp at +4s must deduplicate (no fabricated +2.5s timestamp); +6s appends cleanly
         let liveTick = [
-            MetricSample(timestamp: now.addingTimeInterval(-5), value: 15),
-            MetricSample(timestamp: now.addingTimeInterval(-2), value: 25),
-            MetricSample(timestamp: now, value: 35)
+            MetricSample(timestamp: base.addingTimeInterval(4), value: 30),
+            MetricSample(timestamp: base.addingTimeInterval(6), value: 40)
         ]
         let merged = AppState.mergeSamples(historical: hist, live: liveTick, maxCount: 90)
-        XCTAssertEqual(merged.count, 3)
-        XCTAssertEqual(merged.last?.value, 35)
-        XCTAssertTrue(merged[2].timestamp > merged[1].timestamp)
+        XCTAssertEqual(merged.count, 4)
+        XCTAssertEqual(merged.map(\.timestamp), [
+            base,
+            base.addingTimeInterval(2),
+            base.addingTimeInterval(4),
+            base.addingTimeInterval(6)
+        ])
+        XCTAssertEqual(merged.map(\.value), [10, 20, 30, 40])
+
+        // FIFO cap trims oldest samples only
+        let capped = AppState.mergeSamples(historical: hist, live: liveTick, maxCount: 3)
+        XCTAssertEqual(capped.count, 3)
+        XCTAssertEqual(capped.map(\.value), [20, 30, 40])
+    }
+
+    @MainActor
+    func testNormalizedNetSamplesUnaliasedFIFOPreservesHistoricalSpikes() {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var raw: [MetricSample] = (0..<60).map { i in
+            let isSpike = (i == 25)
+            return MetricSample(
+                timestamp: base.addingTimeInterval(Double(i) * 2.0),
+                value: isSpike ? 8_000_000 : 10_000,
+                secondaryValue: isSpike ? 4_000_000 : 5_000
+            )
+        }
+        let spikeTimestamp = raw[25].timestamp
+        let initialChart = NodeOverviewView.normalizedNetSamples(raw, currentDown: 10_000, currentUp: 5_000)
+        XCTAssertEqual(initialChart.count, 60)
+        let initialCeiling = NodeOverviewView.niceSpeedCeiling(for: initialChart.map { max($0.down, $0.up) }.max() ?? 0)
+
+        // Appending 10 new ticks must never alias away or mutate the historical spike at index 25
+        for step in 1...10 {
+            raw.append(MetricSample(
+                timestamp: base.addingTimeInterval(Double(59 + step) * 2.0),
+                value: 12_000,
+                secondaryValue: 6_000
+            ))
+            let chart = NodeOverviewView.normalizedNetSamples(raw, currentDown: 12_000, currentUp: 6_000)
+            XCTAssertEqual(chart.count, 60 + step)
+            let spikePoint = chart.first(where: { $0.timestamp == spikeTimestamp })
+            XCTAssertEqual(spikePoint?.down, 8_000_000)
+            XCTAssertEqual(spikePoint?.up, 4_000_000)
+            let ceiling = NodeOverviewView.niceSpeedCeiling(for: chart.map { max($0.down, $0.up) }.max() ?? 0)
+            XCTAssertEqual(ceiling, initialCeiling)
+        }
+
+        // Exceeding FIFO cap returns exact latest 90-point FIFO tail without stride downsampling
+        for extra in 70..<100 {
+            raw.append(MetricSample(
+                timestamp: base.addingTimeInterval(Double(extra) * 2.0),
+                value: Double(extra * 100),
+                secondaryValue: Double(extra * 50)
+            ))
+        }
+        let tailed = NodeOverviewView.normalizedNetSamples(raw, currentDown: 9900, currentUp: 4950)
+        XCTAssertEqual(tailed.count, KomariAdapter.realtimeHistoryLimit)
+        XCTAssertEqual(tailed.first?.timestamp, raw[10].timestamp)
+        XCTAssertEqual(tailed.last?.timestamp, raw.last?.timestamp)
+    }
+
+    func testKomariMergeWSReportParsesServerTimestampAndDeduplicates() {
+        let panelID = UUID()
+        var node = MonitoTests.makeNode(panelID: panelID, name: "Komari-WS")
+
+        let ts1Str = "2026-10-26T16:31:36.000Z"
+        let ts2Str = "2026-10-26T16:31:38.000Z"
+        let staleStr = "2026-10-26T16:31:30.000Z"
+        let ts1 = KomariAdapter.parseISO8601(ts1Str)!
+        let ts2 = KomariAdapter.parseISO8601(ts2Str)!
+
+        let report1: [String: Any] = [
+            "updated_at": ts1Str,
+            "cpu": ["usage": 15.5],
+            "network": ["down": 120_000, "up": 45_000]
+        ]
+        node = KomariAdapter.mergeWSReport(report1, into: node)
+        XCTAssertEqual(node.metrics.updatedAt, ts1)
+        XCTAssertEqual(node.netHistory.count, 1)
+        XCTAssertEqual(node.netHistory[0].timestamp, ts1)
+        XCTAssertEqual(node.netHistory[0].value, 120_000)
+        XCTAssertEqual(node.netHistory[0].secondaryValue, 45_000)
+
+        // Identical server updated_at must NOT append a duplicate sample
+        node = KomariAdapter.mergeWSReport(report1, into: node)
+        XCTAssertEqual(node.netHistory.count, 1)
+        XCTAssertEqual(node.cpuHistory.count, 1)
+
+        // Older/stale server timestamp must NOT append out-of-order sample
+        let staleReport: [String: Any] = [
+            "updated_at": staleStr,
+            "network": ["down": 999_000, "up": 999_000]
+        ]
+        node = KomariAdapter.mergeWSReport(staleReport, into: node)
+        XCTAssertEqual(node.netHistory.count, 1)
+
+        // Newer server timestamp (via "time" fallback) appends cleanly
+        let report2: [String: Any] = [
+            "time": ts2Str,
+            "cpu": ["usage": 22.0],
+            "network": ["down": 240_000, "up": 80_000]
+        ]
+        node = KomariAdapter.mergeWSReport(report2, into: node)
+        XCTAssertEqual(node.metrics.updatedAt, ts2)
+        XCTAssertEqual(node.netHistory.count, 2)
+        XCTAssertEqual(node.netHistory[1].timestamp, ts2)
+        XCTAssertEqual(node.netHistory[1].value, 240_000)
+        XCTAssertEqual(node.netHistory[1].secondaryValue, 80_000)
+    }
+
+    @MainActor
+    func testAppStateApplyDetailedNodePreservesLiveHistoryOnBackgroundRefresh() {
+        let appState = AppState()
+        let panelID = UUID()
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let liveNetHistory = [
+            MetricSample(timestamp: base.addingTimeInterval(10), value: 100_000, secondaryValue: 50_000),
+            MetricSample(timestamp: base.addingTimeInterval(12), value: 5_000_000, secondaryValue: 2_500_000),
+            MetricSample(timestamp: base.addingTimeInterval(14), value: 120_000, secondaryValue: 60_000)
+        ]
+        let liveCpuHistory = [
+            MetricSample(timestamp: base.addingTimeInterval(10), value: 12.0),
+            MetricSample(timestamp: base.addingTimeInterval(12), value: 45.0),
+            MetricSample(timestamp: base.addingTimeInterval(14), value: 14.0)
+        ]
+        let liveNode = MonitoTests.makeNode(
+            id: "panel:node-1",
+            panelID: panelID,
+            name: "Edge-1",
+            cpuHistory: liveCpuHistory,
+            netHistory: liveNetHistory
+        )
+        appState.nodesByPanel[panelID] = [liveNode]
+
+        // Background 15s poll returns coarse DB history + fresh ping tasks
+        let coarseNetHistory = [
+            MetricSample(timestamp: base, value: 10_000, secondaryValue: 5_000),
+            MetricSample(timestamp: base.addingTimeInterval(60), value: 20_000, secondaryValue: 10_000)
+        ]
+        let freshPing = [
+            PingTaskSummary(id: 1, name: "CT", type: "icmp", target: "1.1.1.1", intervalSeconds: 60, latestMs: 42, avgMs: 40, minMs: 38, maxMs: 45, lossPercent: 0)
+        ]
+        let detailPollNode = MonitoTests.makeNode(
+            id: "panel:node-1",
+            panelID: panelID,
+            name: "Edge-1",
+            cpuHistory: [MetricSample(timestamp: base, value: 5.0)],
+            netHistory: coarseNetHistory,
+            pingTasks: freshPing
+        )
+
+        // Default background detail refresh (seedHistories: false) must preserve live histories & still update ping tasks
+        appState.applyDetailedNode(detailPollNode)
+        let afterPoll = appState.nodesByPanel[panelID]?.first
+        XCTAssertEqual(afterPoll?.netHistory.map(\.timestamp), liveNetHistory.map(\.timestamp))
+        XCTAssertEqual(afterPoll?.netHistory.map(\.value), liveNetHistory.map(\.value))
+        XCTAssertEqual(afterPoll?.cpuHistory.map(\.value), liveCpuHistory.map(\.value))
+        XCTAssertEqual(afterPoll?.pingTasks.first?.latestMs, 42)
+        XCTAssertEqual(afterPoll?.metrics.latencyMs, 42)
+
+        // Explicit initial/manual seed (seedHistories: true) merges seed history with live points cleanly
+        let seedNetHistory = [
+            MetricSample(timestamp: base.addingTimeInterval(6), value: 80_000, secondaryValue: 40_000),
+            MetricSample(timestamp: base.addingTimeInterval(8), value: 90_000, secondaryValue: 45_000)
+        ]
+        let initialSeedNode = MonitoTests.makeNode(
+            id: "panel:node-1",
+            panelID: panelID,
+            name: "Edge-1",
+            netHistory: seedNetHistory
+        )
+        appState.applyDetailedNode(initialSeedNode, seedHistories: true)
+        let afterSeed = appState.nodesByPanel[panelID]?.first
+        XCTAssertEqual(afterSeed?.netHistory.count, 5)
+        XCTAssertEqual(afterSeed?.netHistory.first?.timestamp, base.addingTimeInterval(6))
+        XCTAssertEqual(afterSeed?.netHistory[3].value, 5_000_000)
     }
 
     @MainActor
