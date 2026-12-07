@@ -11,15 +11,64 @@ import Foundation
 public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
+    private let stateLock = NSLock()
+    private var _resolvedBaseURL: String
+    private var _cachedSecrets: PanelSecrets?
 
-    public init(panel: PanelConfig) {
+    public init(
+        panel: PanelConfig,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
+        self._resolvedBaseURL = panel.normalizedBaseURL
     }
 
-    private func makeURL(_ path: String, query: [URLQueryItem] = []) throws -> URL {
-        let base = panel.normalizedBaseURL
-        guard !base.isEmpty, var comps = URLComponents(string: base + path) else {
+    private var activeBaseURL: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _resolvedBaseURL
+    }
+
+    private var activeWebsocketBaseURL: String {
+        let base = activeBaseURL
+        if base.hasPrefix("https://") {
+            return "wss://" + base.dropFirst("https://".count)
+        } else if base.hasPrefix("http://") {
+            return "ws://" + base.dropFirst("http://".count)
+        }
+        return base
+    }
+
+    private func updateResolvedBaseURL(_ next: String) {
+        stateLock.lock()
+        _resolvedBaseURL = next
+        stateLock.unlock()
+    }
+
+    private func latestSecrets(fallback: PanelSecrets?) -> PanelSecrets? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _cachedSecrets ?? fallback
+    }
+
+    private func storeCachedSecrets(_ secrets: PanelSecrets?) {
+        stateLock.lock()
+        _cachedSecrets = secrets
+        stateLock.unlock()
+    }
+
+    private func makeURL(_ path: String, query: [URLQueryItem] = [], baseOverride: String? = nil) throws -> URL {
+        let base = baseOverride ?? activeBaseURL
+        let normalizedPath = path.hasPrefix("/") ? path : "/" + path
+        guard !base.isEmpty, var comps = URLComponents(string: base + normalizedPath) else {
             throw PanelAdapterError.invalidURL
         }
         if !query.isEmpty {
@@ -30,8 +79,9 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     }
 
     private func makeWSURL(_ path: String, query: [URLQueryItem] = []) throws -> URL {
-        let base = panel.websocketBaseURL
-        guard !base.isEmpty, var comps = URLComponents(string: base + path) else {
+        let base = activeWebsocketBaseURL
+        let normalizedPath = path.hasPrefix("/") ? path : "/" + path
+        guard !base.isEmpty, var comps = URLComponents(string: base + normalizedPath) else {
             throw PanelAdapterError.invalidURL
         }
         if !query.isEmpty {
@@ -45,9 +95,62 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         panel.tempShareToken.isEmpty ? [:] : ["temp_key": panel.tempShareToken]
     }
 
+    /// Executes an HTTP/RPC2 request with automatic scheme fallback (for schemeless URLs)
+    /// and automatic re-authentication on 401/403 when credentials are configured.
+    private func performWithRecovery<T: Sendable>(
+        secrets: PanelSecrets?,
+        allowSchemeFallback: Bool = true,
+        operation: @Sendable (PanelSecrets?) async throws -> T
+    ) async throws -> T {
+        let initialSecrets = latestSecrets(fallback: secrets)
+        do {
+            return try await operation(initialSecrets)
+        } catch let err as PanelAdapterError {
+            switch err {
+            case .sessionExpired, .authenticationRequired:
+                if panel.authMode == .credentials,
+                   !panel.username.isEmpty,
+                   !(initialSecrets?.password ?? "").isEmpty {
+                    let refreshed = try await authenticate(secrets: initialSecrets)
+                    if let refreshed {
+                        storeCachedSecrets(refreshed)
+                        try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                    }
+                    return try await operation(refreshed)
+                }
+                throw err
+            case .networkError:
+                if allowSchemeFallback && !panel.hasExplicitScheme {
+                    let current = activeBaseURL
+                    let alternate: String?
+                    if current.hasPrefix("https://") {
+                        alternate = "http://" + current.dropFirst("https://".count)
+                    } else if current.hasPrefix("http://") {
+                        alternate = "https://" + current.dropFirst("http://".count)
+                    } else {
+                        alternate = nil
+                    }
+                    if let alternate {
+                        updateResolvedBaseURL(alternate)
+                        do {
+                            return try await operation(initialSecrets)
+                        } catch {
+                            updateResolvedBaseURL(current)
+                            throw err
+                        }
+                    }
+                }
+                throw err
+            default:
+                throw err
+            }
+        }
+    }
+
     // MARK: - Auth
 
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? {
+        if let secrets { storeCachedSecrets(secrets) }
         if panel.authMode == .apiKey, let key = secrets?.apiKey, !key.isEmpty {
             _ = try await callRPC2(method: "common:getMe", params: [:], secrets: secrets)
             return secrets
@@ -58,6 +161,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         guard !panel.username.isEmpty, let password = secrets?.password, !password.isEmpty else {
             throw PanelAdapterError.authenticationRequired("请输入 Komari 管理员账号和密码")
         }
+        PanelCookieJarRegistry.shared.reset(for: panel.id)
         let url = try makeURL("/api/login")
         var bodyObj: [String: String] = ["username": panel.username, "password": password]
         if let totp = secrets?.twoFactorSecret, !totp.isEmpty {
@@ -67,15 +171,31 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         let (data, httpResp) = try await http.request(url: url, method: "POST", body: body, secrets: nil, extraCookies: extraCookies)
 
         var updated = secrets ?? PanelSecrets()
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let dataObj = json["data"] as? [String: Any],
-           let cookieObj = dataObj["set-cookie"] as? [String: Any],
-           let token = cookieObj["session_token"] as? String {
-            updated.sessionCookie = token
-        } else if let setCookie = httpResp.value(forHTTPHeaderField: "Set-Cookie"),
-                  let token = extractCookieValue(named: "session_token", from: setCookie) {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let status = json["status"] as? String, status.lowercased() == "error" {
+                let msg = (json["message"] as? String) ?? "登录失败"
+                throw PanelAdapterError.sessionExpired(msg)
+            }
+            if let dataObj = json["data"] as? [String: Any],
+               let cookieObj = dataObj["set-cookie"] as? [String: Any],
+               let token = cookieObj["session_token"] as? String, !token.isEmpty {
+                updated.sessionCookie = token
+            }
+        }
+        if (updated.sessionCookie ?? "").isEmpty,
+           let headerFields = httpResp.allHeaderFields as? [String: String],
+           let respURL = httpResp.url ?? URL(string: activeBaseURL) {
+            let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL)
+            if let token = cookies.first(where: { $0.name == "session_token" })?.value, !token.isEmpty {
+                updated.sessionCookie = token
+            }
+        }
+        if (updated.sessionCookie ?? "").isEmpty,
+           let setCookie = httpResp.value(forHTTPHeaderField: "Set-Cookie"),
+           let token = extractCookieValue(named: "session_token", from: setCookie) {
             updated.sessionCookie = token
         }
+        storeCachedSecrets(updated)
         return updated
     }
 
@@ -117,67 +237,182 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     }
 
     public func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode] {
-        // Fetch metadata + latest status + public ping tasks concurrently
-        async let nodesRaw = callRPC2(method: "common:getNodes", params: [:], secrets: secrets)
-        async let latestRaw = callRPC2(method: "common:getNodesLatestStatus", params: [:], secrets: secrets)
-        async let pingTaskDefsList = fetchPublicPingTaskDefinitionsWithClients(secrets: secrets)
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            var clientDicts: [[String: Any]] = []
+            var latestDict: [String: [String: Any]] = [:]
+            var primaryError: Error?
 
-        let nodesAny = try await nodesRaw
-        let latestAny = try? await latestRaw
-        let pingTaskDefs = await pingTaskDefsList
+            // 1. Primary: Komari JSON-RPC2 (common:getNodes + common:getNodesLatestStatus)
+            do {
+                async let nodesRaw = callRPC2(method: "common:getNodes", params: [:], secrets: activeSecrets)
+                async let latestRaw = callRPC2(method: "common:getNodesLatestStatus", params: [:], secrets: activeSecrets)
+                let nodesAny = try await nodesRaw
+                clientDicts = Self.extractNodeDicts(from: nodesAny)
+                if let latestAny = try? await latestRaw as? [String: [String: Any]] {
+                    latestDict = latestAny
+                }
+            } catch let err as PanelAdapterError {
+                switch err {
+                case .sessionExpired, .authenticationRequired:
+                    throw err
+                default:
+                    primaryError = err
+                }
+            } catch {
+                primaryError = error
+            }
 
-        let clientDicts = Self.extractNodeDicts(from: nodesAny)
-        let latestDict = (latestAny as? [String: [String: Any]]) ?? [:]
+            // 2. Fallback: REST GET /api/nodes
+            if clientDicts.isEmpty {
+                if let restNodes = try? await fetchNodesViaREST(secrets: activeSecrets), !restNodes.isEmpty {
+                    clientDicts = restNodes
+                }
+            }
 
-        var results = clientDicts.map { raw in
-            let uuid = (raw["uuid"] as? String) ?? UUID().uuidString
-            let status = latestDict[uuid] ?? [:]
-            let nodeTaskDefs = pingTaskDefs.filter { $0.applies(to: uuid) }.map(\.summary)
-            return mapKomariNode(clientDict: raw, statusDict: status, pingTasks: nodeTaskDefs)
-        }
+            // 3. Fallback: REST GET /api/public (and /api/clients JSON if proxied)
+            if clientDicts.isEmpty {
+                if let publicNodes = try? await fetchNodesViaEndpoint("/api/public", secrets: activeSecrets), !publicNodes.isEmpty {
+                    clientDicts = publicNodes
+                } else if let clientsNodes = try? await fetchNodesViaEndpoint("/api/clients", secrets: activeSecrets), !clientsNodes.isEmpty {
+                    clientDicts = clientsNodes
+                }
+            }
 
-        // Attach 1h ping stats concurrently for node cards & top latency badge
-        await withTaskGroup(of: (Int, [PingTaskSummary]?).self) { group in
-            for idx in results.indices {
-                let uuid = results[idx].remoteID
-                let existingTasks = results[idx].pingTasks
+            if clientDicts.isEmpty, let primaryError {
+                throw primaryError
+            }
+
+            let pingTaskDefs = await fetchPublicPingTaskDefinitionsWithClients(secrets: activeSecrets)
+
+            // If latestDict is empty (e.g. REST fallback or RPC2 latest status failed), try one-shot WS /api/clients snapshot
+            if latestDict.isEmpty && !clientDicts.isEmpty {
+                if let wsSnapshot = await fetchOneShotClientStatusSnapshot(secrets: activeSecrets) {
+                    latestDict = wsSnapshot
+                }
+            }
+
+            var results = clientDicts.map { raw in
+                let uuid = (raw["uuid"] as? String) ?? (raw["id"] as? String) ?? UUID().uuidString
+                let status = latestDict[uuid] ?? (raw["status"] as? [String: Any]) ?? [:]
                 let nodeTaskDefs = pingTaskDefs.filter { $0.applies(to: uuid) }.map(\.summary)
-                group.addTask {
-                    let merged = await self.fetchBestPingSummaries(
-                        uuid: uuid,
-                        knownTasks: existingTasks,
-                        fallbackTaskDefs: nodeTaskDefs,
-                        hours: 1,
-                        includeHistory: false,
-                        secrets: secrets
-                    )
-                    return (idx, merged)
+                return mapKomariNode(clientDict: raw, statusDict: status, pingTasks: nodeTaskDefs)
+            }
+
+            // Fallback per-node recent load if status metrics are still missing for any node
+            await withTaskGroup(of: (Int, [[String: Any]]?).self) { group in
+                for idx in results.indices where results[idx].metrics.ramTotalBytes == 0 && results[idx].metrics.uptimeSeconds == 0 {
+                    let uuid = results[idx].remoteID
+                    group.addTask {
+                        let recent = await self.fetchRecentLoadRecords(uuid: uuid, secrets: activeSecrets)
+                        return (idx, recent.isEmpty ? nil : recent)
+                    }
+                }
+                for await (idx, recent) in group {
+                    if let recent, let latest = recent.last {
+                        results[idx] = self.mergeWSReport(latest, into: results[idx])
+                        results[idx] = self.applyRecentRecords(recent, to: results[idx])
+                    }
                 }
             }
-            for await (idx, stats) in group {
-                if let stats, !stats.isEmpty {
-                    results[idx].pingTasks = stats
+
+            // Attach 1h ping stats concurrently for node cards & top latency badge
+            await withTaskGroup(of: (Int, [PingTaskSummary]?).self) { group in
+                for idx in results.indices {
+                    let uuid = results[idx].remoteID
+                    let existingTasks = results[idx].pingTasks
+                    let nodeTaskDefs = pingTaskDefs.filter { $0.applies(to: uuid) }.map(\.summary)
+                    group.addTask {
+                        let merged = await self.fetchBestPingSummaries(
+                            uuid: uuid,
+                            knownTasks: existingTasks,
+                            fallbackTaskDefs: nodeTaskDefs,
+                            hours: 1,
+                            includeHistory: false,
+                            secrets: activeSecrets
+                        )
+                        return (idx, merged)
+                    }
                 }
-                if let first = results[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
-                    results[idx].metrics.latencyMs = first.latestMs
+                for await (idx, stats) in group {
+                    if let stats, !stats.isEmpty {
+                        results[idx].pingTasks = stats
+                    }
+                    if let first = results[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
+                        results[idx].metrics.latencyMs = first.latestMs
+                    }
                 }
+            }
+
+            return results.sorted {
+                if $0.weight != $1.weight { return $0.weight < $1.weight }
+                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
             }
         }
+    }
 
-        return results.sorted {
-            if $0.weight != $1.weight { return $0.weight < $1.weight }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+    private func fetchNodesViaREST(secrets: PanelSecrets?) async throws -> [[String: Any]] {
+        try await fetchNodesViaEndpoint("/api/nodes", secrets: secrets)
+    }
+
+    private func fetchNodesViaEndpoint(_ path: String, secrets: PanelSecrets?) async throws -> [[String: Any]] {
+        let url = try makeURL(path)
+        let (data, _) = try await http.request(url: url, secrets: secrets, extraCookies: extraCookies)
+        let json = try JSONSerialization.jsonObject(with: data)
+        return Self.extractNodeDicts(from: json)
+    }
+
+    private func fetchOneShotClientStatusSnapshot(secrets: PanelSecrets?) async -> [String: [String: Any]]? {
+        guard let wsURL = try? makeWSURL("/api/clients") else { return nil }
+        guard let task = try? await http.openWebSocketTask(url: wsURL, secrets: secrets, extraCookies: extraCookies, timeout: 6) else {
+            return nil
+        }
+        defer { task.cancel(with: .normalClosure, reason: nil) }
+        do {
+            let msg = try await withAsyncTimeout(seconds: 6) {
+                try await task.send(.string("get"))
+                return try await withTaskCancellationHandler {
+                    try await task.receive()
+                } onCancel: {
+                    task.cancel(with: .goingAway, reason: nil)
+                }
+            }
+            let textPayload: String?
+            switch msg {
+            case .string(let text): textPayload = text
+            case .data(let data): textPayload = String(data: data, encoding: .utf8)
+            @unknown default: textPayload = nil
+            }
+            guard let textPayload,
+                  let data = textPayload.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let payload = (root["data"] as? [String: Any]) ?? (root["reports"] as? [String: Any]) ?? root as [String: Any]?,
+                  let reports = (payload["data"] as? [String: [String: Any]]) ?? (payload["clients"] as? [String: [String: Any]]) else {
+                return nil
+            }
+            let onlineSet = Set((payload["online"] as? [String]) ?? [])
+            var normalized: [String: [String: Any]] = [:]
+            for (uuid, report) in reports {
+                var enriched = Self.flattenWSReport(report)
+                if !onlineSet.isEmpty {
+                    enriched["online"] = onlineSet.contains(uuid)
+                }
+                normalized[uuid] = enriched
+            }
+            return normalized
+        } catch {
+            return nil
         }
     }
 
     public func fetchNodeDetail(node: ServerNode, secrets: PanelSecrets?) async throws -> ServerNode {
+        let activeSecrets = latestSecrets(fallback: secrets)
         var updated = node
 
         // Fetch load/network history and ping tasks/history concurrently
-        async let recentLoadTask = fetchRecentLoadRecords(uuid: node.remoteID, secrets: secrets)
-        async let pingTaskDefsTask = fetchPublicPingTaskDefinitions(filterNodeUUID: node.remoteID, secrets: secrets)
-        async let pingStatsTask = try? fetchPingMetricStats(uuid: node.remoteID, tasks: node.pingTasks, hours: 6, secrets: secrets)
-        async let pingRecordsTask = fetchPingRecordsBundle(uuid: node.remoteID, hours: 6, secrets: secrets)
+        async let recentLoadTask = fetchRecentLoadRecords(uuid: node.remoteID, secrets: activeSecrets)
+        async let pingTaskDefsTask = fetchPublicPingTaskDefinitions(filterNodeUUID: node.remoteID, secrets: activeSecrets)
+        async let pingStatsTask = try? fetchPingMetricStats(uuid: node.remoteID, tasks: node.pingTasks, hours: 6, secrets: activeSecrets)
+        async let pingRecordsTask = fetchPingRecordsBundle(uuid: node.remoteID, hours: 6, secrets: activeSecrets)
 
         let (recentArr, taskDefs, statsSummaries, pingBundle) = await (recentLoadTask, pingTaskDefsTask, pingStatsTask, pingRecordsTask)
 
@@ -203,19 +438,50 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         return updated
     }
 
-    /// Single shared WebSocket connection (`/api/clients`) per Komari panel!
+    /// Single shared WebSocket connection (`/api/clients`) per Komari panel with HTTP fallback & watchdog.
     public func streamRealtimeUpdates(
         secrets: PanelSecrets?,
         onUpdate: @escaping @Sendable ([ServerNode]) -> Void,
         onStateChange: @escaping @Sendable (ConnectionState) -> Void
     ) async {
+        storeCachedSecrets(secrets)
         onStateChange(.connecting)
+
+        var activeSecrets = secrets
+        if panel.authMode == .credentials, (activeSecrets?.sessionCookie ?? "").isEmpty {
+            do {
+                if let authed = try await authenticate(secrets: activeSecrets) {
+                    activeSecrets = authed
+                    try? await KeychainStore.shared.saveSecrets(authed, for: panel.id)
+                }
+            } catch let err as PanelAdapterError {
+                if case .sessionExpired(let msg) = err {
+                    onStateChange(.expired(msg))
+                    return
+                }
+                if case .authenticationRequired(let msg) = err {
+                    onStateChange(.expired(msg))
+                    return
+                }
+            } catch {
+                // Continue into reconnect loop on transient network error
+            }
+        }
+
         var cachedNodes: [ServerNode] = []
         do {
-            cachedNodes = try await fetchNodes(secrets: secrets)
-            onUpdate(cachedNodes)
+            cachedNodes = try await fetchNodes(secrets: activeSecrets)
+            activeSecrets = latestSecrets(fallback: activeSecrets)
+            if !cachedNodes.isEmpty {
+                onUpdate(cachedNodes)
+                onStateChange(.connected)
+            }
         } catch let err as PanelAdapterError {
             if case .sessionExpired(let msg) = err {
+                onStateChange(.expired(msg))
+                return
+            }
+            if case .authenticationRequired(let msg) = err {
                 onStateChange(.expired(msg))
                 return
             }
@@ -224,17 +490,36 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         }
 
         var tickCount = 0
+        var backoffSeconds: Double = 2.0
+
         while !Task.isCancelled {
             do {
                 let wsURL = try makeWSURL("/api/clients")
-                let task = http.webSocketTask(url: wsURL, secrets: secrets, extraCookies: extraCookies)
-                task.resume()
+                let wsTask = try await http.openWebSocketTask(
+                    url: wsURL,
+                    secrets: latestSecrets(fallback: activeSecrets),
+                    extraCookies: extraCookies,
+                    timeout: min(http.effectiveTimeout, 15)
+                )
+                backoffSeconds = 2.0
                 onStateChange(.connected)
 
-                // Send "get" periodically and decode pushed snapshots
+                defer {
+                    wsTask.cancel(with: .normalClosure, reason: nil)
+                }
+
+                // Send "get" periodically and decode pushed snapshots with bounded timeout
                 while !Task.isCancelled {
-                    try await task.send(.string("get"))
-                    let msg = try await task.receive()
+                    let frameTimeout = min(http.effectiveTimeout, 12)
+                    let msg = try await withAsyncTimeout(seconds: frameTimeout) {
+                        try await wsTask.send(.string("get"))
+                        return try await withTaskCancellationHandler {
+                            try await wsTask.receive()
+                        } onCancel: {
+                            wsTask.cancel(with: .goingAway, reason: nil)
+                        }
+                    }
+
                     let textPayload: String?
                     switch msg {
                     case .string(let text):
@@ -247,26 +532,36 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
 
                     if let text = textPayload,
                        let data = text.data(using: .utf8),
-                       let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let payload = root["data"] as? [String: Any] {
+                       let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        let payload = (root["data"] as? [String: Any]) ?? root
                         let onlineSet = Set((payload["online"] as? [String]) ?? [])
-                        let reports = (payload["data"] as? [String: [String: Any]]) ?? [:]
+                        let reports = (payload["data"] as? [String: [String: Any]])
+                            ?? (payload["clients"] as? [String: [String: Any]])
+                            ?? [:]
 
-                        if cachedNodes.isEmpty {
-                            cachedNodes = (try? await fetchNodes(secrets: secrets)) ?? []
+                        if cachedNodes.isEmpty || (tickCount > 0 && tickCount % 24 == 0) {
+                            if let freshMetadata = try? await fetchNodes(secrets: latestSecrets(fallback: activeSecrets)), !freshMetadata.isEmpty {
+                                cachedNodes = Self.mergeMetadataPreservingHistory(existing: cachedNodes, incoming: freshMetadata)
+                            }
                         }
+
                         var nextNodes = cachedNodes
                         for idx in nextNodes.indices {
                             let uuid = nextNodes[idx].remoteID
-                            nextNodes[idx].isOnline = onlineSet.contains(uuid)
+                            if !onlineSet.isEmpty {
+                                nextNodes[idx].isOnline = onlineSet.contains(uuid)
+                            }
                             if let report = reports[uuid] {
+                                if onlineSet.isEmpty, let onlineFlag = report["online"] as? Bool {
+                                    nextNodes[idx].isOnline = onlineFlag
+                                }
                                 nextNodes[idx] = mergeWSReport(report, into: nextNodes[idx])
                             }
                         }
 
                         tickCount += 1
                         if tickCount % 12 == 0 {
-                            nextNodes = await refreshPingStatsForNodes(nextNodes, secrets: secrets)
+                            nextNodes = await refreshPingStatsForNodes(nextNodes, secrets: latestSecrets(fallback: activeSecrets))
                         }
 
                         cachedNodes = nextNodes
@@ -274,27 +569,55 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                     }
                     try await Task.sleep(nanoseconds: 2_500_000_000)
                 }
-                task.cancel(with: .normalClosure, reason: nil)
             } catch {
                 if Task.isCancelled { return }
+                if let adapterErr = error as? PanelAdapterError {
+                    if case .sessionExpired(let msg) = adapterErr {
+                        if panel.authMode == .credentials,
+                           let authed = try? await authenticate(secrets: latestSecrets(fallback: activeSecrets)) {
+                            activeSecrets = authed
+                            try? await KeychainStore.shared.saveSecrets(authed, for: panel.id)
+                            continue
+                        }
+                        onStateChange(.expired(msg))
+                        return
+                    }
+                    if case .authenticationRequired(let msg) = adapterErr {
+                        onStateChange(.expired(msg))
+                        return
+                    }
+                }
+
                 onStateChange(.reconnecting)
-                // HTTP fallback polling so node detail & dashboard keep refreshing even if WS is blocked/dropping
+
+                // HTTP fallback polling so node list & node detail keep refreshing even if WS is dropped by proxy
                 do {
-                    let polled = try await fetchNodes(secrets: secrets)
+                    let polled = try await fetchNodes(secrets: latestSecrets(fallback: activeSecrets))
+                    activeSecrets = latestSecrets(fallback: activeSecrets)
                     if !polled.isEmpty {
-                        cachedNodes = polled
+                        cachedNodes = Self.mergeMetadataPreservingHistory(existing: cachedNodes, incoming: polled)
+                        backoffSeconds = 2.0
                         onStateChange(.connected)
-                        onUpdate(polled)
+                        onUpdate(cachedNodes)
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        continue
                     }
                 } catch let err as PanelAdapterError {
                     if case .sessionExpired(let msg) = err {
                         onStateChange(.expired(msg))
                         return
                     }
+                    if case .authenticationRequired(let msg) = err {
+                        onStateChange(.expired(msg))
+                        return
+                    }
                 } catch {
-                    // Keep reconnecting
+                    // Fall through to exponential backoff
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+
+                let sleepNs = UInt64(backoffSeconds * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: sleepNs)
+                backoffSeconds = min(20.0, backoffSeconds * 1.8)
             }
         }
     }
@@ -307,6 +630,12 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             if !parsed.isEmpty { return parsed }
         }
         if let url = try? makeURL("/api/task/ping"),
+           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            let parsed = Self.parsePingTaskDefinitions(from: json)
+            if !parsed.isEmpty { return parsed }
+        }
+        if let url = try? makeURL("/api/ping"),
            let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
            let json = try? JSONSerialization.jsonObject(with: data) {
             let parsed = Self.parsePingTaskDefinitions(from: json)
@@ -326,7 +655,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     }
 
     private func fetchRecentLoadRecords(uuid: String, secrets: PanelSecrets?) async -> [[String: Any]] {
-        // Prefer /api/records/load (full 1h DB records), then /api/recent/:uuid, then RPC2 fallbacks
+        // Prefer /api/records/load (full 1h DB records), then /api/recent/:uuid, /api/recent?uuid=, then RPC2 fallbacks
         if let url = try? makeURL("/api/records/load", query: [
             URLQueryItem(name: "uuid", value: uuid),
             URLQueryItem(name: "hours", value: "1")
@@ -339,6 +668,12 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             }
         }
         if let url = try? makeURL("/api/recent/\(uuid)"),
+           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let arr = (root["data"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]), !arr.isEmpty {
+            return arr
+        }
+        if let url = try? makeURL("/api/recent", query: [URLQueryItem(name: "uuid", value: uuid)]),
            let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let arr = (root["data"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]), !arr.isEmpty {
@@ -371,6 +706,23 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let dataDict = (root["data"] as? [String: Any]) ?? root
             if let tasksArr = dataDict["tasks"] as? [[String: Any]] {
+                parsedTasks = Self.parsePingTasks(from: tasksArr)
+            }
+            if let records = (dataDict["records"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]) {
+                grouped = Self.groupPingRecords(records)
+            }
+        }
+
+        // 1b. REST fallback /api/ping?uuid=...&hours=...
+        if grouped.isEmpty,
+           let url = try? makeURL("/api/ping", query: [
+               URLQueryItem(name: "uuid", value: uuid),
+               URLQueryItem(name: "hours", value: String(hours))
+           ]),
+           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let dataDict = (root["data"] as? [String: Any]) ?? root
+            if parsedTasks.isEmpty, let tasksArr = dataDict["tasks"] as? [[String: Any]] {
                 parsedTasks = Self.parsePingTasks(from: tasksArr)
             }
             if let records = (dataDict["records"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]) {
@@ -688,10 +1040,84 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             return arr
         }
         if let map = any as? [String: Any] {
-            if let dataArr = map["data"] as? [[String: Any]] { return dataArr }
+            if let dataArr = (map["data"] as? [[String: Any]])
+                ?? (map["nodes"] as? [[String: Any]])
+                ?? (map["clients"] as? [[String: Any]])
+                ?? (map["list"] as? [[String: Any]]) {
+                return dataArr
+            }
+            if let dataMap = map["data"] as? [String: Any] {
+                let nested = dataMap.values.compactMap { $0 as? [String: Any] }
+                    .filter { $0["uuid"] != nil || $0["id"] != nil || $0["name"] != nil }
+                if !nested.isEmpty { return nested }
+            }
             return map.values.compactMap { $0 as? [String: Any] }
+                .filter { $0["uuid"] != nil || $0["id"] != nil || $0["name"] != nil }
         }
         return []
+    }
+
+    static func flattenWSReport(_ report: [String: Any]) -> [String: Any] {
+        var flat = report
+        if let cpu = (report["cpu"] as? [String: Any])?["usage"] { flat["cpu"] = cpu }
+        if let ram = report["ram"] as? [String: Any] {
+            if let used = ram["used"] { flat["ram"] = used }
+            if let total = ram["total"] { flat["ram_total"] = total }
+        }
+        if let swap = report["swap"] as? [String: Any] {
+            if let used = swap["used"] { flat["swap"] = used }
+            if let total = swap["total"] { flat["swap_total"] = total }
+        }
+        if let disk = report["disk"] as? [String: Any] {
+            if let used = disk["used"] { flat["disk"] = used }
+            if let total = disk["total"] { flat["disk_total"] = total }
+        }
+        if let net = report["network"] as? [String: Any] {
+            if let up = net["up"] { flat["net_out"] = up }
+            if let down = net["down"] { flat["net_in"] = down }
+            if let tUp = net["totalUp"] { flat["net_total_up"] = tUp }
+            if let tDown = net["totalDown"] { flat["net_total_down"] = tDown }
+        }
+        if let load = report["load"] as? [String: Any] {
+            if let l1 = load["load1"] { flat["load"] = l1 }
+            if let l5 = load["load5"] { flat["load5"] = l5 }
+            if let l15 = load["load15"] { flat["load15"] = l15 }
+        }
+        if let conn = report["connections"] as? [String: Any] {
+            if let tcp = conn["tcp"] { flat["connections"] = tcp }
+            if let udp = conn["udp"] { flat["connections_udp"] = udp }
+        }
+        return flat
+    }
+
+    static func mergeMetadataPreservingHistory(existing: [ServerNode], incoming: [ServerNode]) -> [ServerNode] {
+        guard !existing.isEmpty else { return incoming }
+        let prevByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        return incoming.map { item in
+            guard let prev = prevByID[item.id] else { return item }
+            var merged = item
+            merged.cpuHistory = prev.cpuHistory
+            merged.ramHistory = prev.ramHistory
+            merged.netHistory = prev.netHistory
+            merged.connHistory = prev.connHistory
+            if merged.pingTasks.isEmpty {
+                merged.pingTasks = prev.pingTasks
+            } else if !prev.pingTasks.isEmpty {
+                merged.pingTasks = mergePingSummaries(
+                    nodeUUID: merged.remoteID,
+                    existing: prev.pingTasks,
+                    taskDefs: [],
+                    stats: merged.pingTasks,
+                    bundleTasks: [],
+                    recordsByTask: [:]
+                )
+            }
+            if merged.metrics.latencyMs == nil {
+                merged.metrics.latencyMs = prev.metrics.latencyMs
+                    ?? merged.pingTasks.first(where: { $0.latestMs >= 0 })?.latestMs
+            }
+            return merged
+        }
     }
 
     private static func parsePingTaskDefinitions(from any: Any?) -> [PingTaskDefinition] {
@@ -987,7 +1413,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             adminRemark: (clientDict["remark"] as? String) ?? ""
         )
 
-        let isOnline = (statusDict["online"] as? Bool) ?? (metrics.uptimeSeconds > 0 && Date().timeIntervalSince(metrics.updatedAt) < 30)
+        let isOnline = (statusDict["online"] as? Bool) ?? (metrics.uptimeSeconds > 0 && abs(Date().timeIntervalSince(metrics.updatedAt)) < 120)
         return ServerNode(
             id: "\(panel.id.uuidString):\(uuid)",
             panelId: panel.id,
@@ -1151,14 +1577,14 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         netSamples.sort { $0.timestamp < $1.timestamp }
         connSamples.sort { $0.timestamp < $1.timestamp }
 
-        if !cpuSamples.isEmpty { updated.cpuHistory = Array(cpuSamples.suffix(60)) }
-        if !ramSamples.isEmpty { updated.ramHistory = Array(ramSamples.suffix(60)) }
-        if !netSamples.isEmpty { updated.netHistory = Array(netSamples.suffix(60)) }
-        if !connSamples.isEmpty { updated.connHistory = Array(connSamples.suffix(60)) }
+        if !cpuSamples.isEmpty { updated.cpuHistory = Array(cpuSamples.suffix(90)) }
+        if !ramSamples.isEmpty { updated.ramHistory = Array(ramSamples.suffix(90)) }
+        if !netSamples.isEmpty { updated.netHistory = Array(netSamples.suffix(90)) }
+        if !connSamples.isEmpty { updated.connHistory = Array(connSamples.suffix(90)) }
         return updated
     }
 
-    private func appendHistory(_ array: inout [MetricSample], sample: MetricSample, maxCount: Int = 60) {
+    private func appendHistory(_ array: inout [MetricSample], sample: MetricSample, maxCount: Int = 90) {
         array.append(sample)
         if array.count > maxCount {
             array.removeFirst(array.count - maxCount)

@@ -156,22 +156,33 @@ struct VnStatTrafficView: View {
     private func load() async {
         isLoading = true
         errorMessage = nil
-        guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        defer { isLoading = false }
+        guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else {
+            errorMessage = "未找到所属面板配置"
+            return
+        }
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             summary = try await adapter.fetchVnStat(node: node, secrets: secrets)
         } catch {
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func installVnStat() async {
         isInstalling = true
         defer { isInstalling = false }
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         let installCmd = "apt-get update && apt-get install -y vnstat || yum install -y epel-release && yum install -y vnstat || apk add vnstat; systemctl enable --now vnstat || true"
         _ = try? await adapter.executeCommand(node: node, command: installCmd, secrets: secrets)
@@ -186,11 +197,18 @@ struct ProcessManagerView: View {
     @Environment(\.dismiss) private var dismiss
 
     let node: ServerNode
+    var initialSortField: ProcessSortField = .cpu
     @State private var processes: [ProcessInfoItem] = []
     @State private var searchText = ""
     @State private var sortField: ProcessSortField = .cpu
     @State private var isLoading = true
     @State private var errorMessage: String?
+
+    init(node: ServerNode, initialSortField: ProcessSortField = .cpu) {
+        self.node = node
+        self.initialSortField = initialSortField
+        _sortField = State(initialValue: initialSortField)
+    }
 
     private var filtered: [ProcessInfoItem] {
         var list = processes
@@ -217,19 +235,27 @@ struct ProcessManagerView: View {
             } else {
                 ForEach(filtered) { proc in
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(proc.name)
                                 .font(.headline)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                             Text("PID \(proc.pid)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Spacer()
+                                .lineLimit(1)
+                                .fixedSize()
+                            Spacer(minLength: 6)
                             Text(String(format: "%.1f%% CPU", proc.cpuPercent))
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.blue)
+                                .lineLimit(1)
+                                .fixedSize()
                             Text(Formatters.bytes(proc.memoryBytes))
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.purple)
+                                .lineLimit(1)
+                                .fixedSize()
                         }
                         Text(proc.command)
                             .font(.caption)
@@ -285,20 +311,31 @@ struct ProcessManagerView: View {
     private func load() async {
         isLoading = true
         errorMessage = nil
-        guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        defer { isLoading = false }
+        guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else {
+            errorMessage = "未找到所属面板配置"
+            return
+        }
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             processes = try await adapter.fetchProcesses(node: node, secrets: secrets)
         } catch {
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func terminate(pid: Int) async {
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         try? await adapter.killProcess(node: node, pid: pid, secrets: secrets)
         await load()
@@ -321,6 +358,7 @@ struct DockerManagerView: View {
     }
 
     let node: ServerNode
+    var isEmbeddedInTab: Bool = false
     @State private var section: DockerSection = .containers
     @State private var overview: DockerOverview?
     @State private var isLoading = true
@@ -328,116 +366,26 @@ struct DockerManagerView: View {
     @State private var logsText: String?
     @State private var logsTitle: String = ""
 
+    private var supportsDocker: Bool {
+        node.capabilities.supportsDocker && node.osKind != .windows
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            Picker("Docker 模块", selection: $section) {
-                ForEach(DockerSection.allCases) { sec in
-                    Text(sec.rawValue).tag(sec)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-
-            if isLoading {
-                Spacer()
-                ProgressView("正在读取 Docker 状态...")
-                Spacer()
-            } else if let errorMessage {
-                ContentUnavailableView("无法读取 Docker", systemImage: "shippingbox", description: Text(errorMessage))
-            } else if let overview {
-                List {
-                    SwiftUI.Section {
-                        HStack {
-                            Label("Docker 服务", systemImage: "shippingbox.fill")
-                            Spacer()
-                            Text(overview.isServiceRunning ? "运行中 v\(overview.daemonVersion)" : "未运行")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(overview.isServiceRunning ? .green : .red)
+        Group {
+            if isEmbeddedInTab {
+                dockerContent
+            } else {
+                dockerContent
+                    .navigationTitle("Docker 管理")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { dismiss() }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
                         }
                     }
-
-                    switch section {
-                    case .containers:
-                        ForEach(overview.containers) { c in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Circle().fill(c.isRunning ? .green : .gray).frame(width: 8, height: 8)
-                                    Text(c.name).font(.headline)
-                                    Spacer()
-                                    Text(c.state).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text(c.image).font(.caption).foregroundStyle(.secondary)
-                                if !c.ports.isEmpty {
-                                    Text(c.ports).font(.caption2).foregroundStyle(.blue)
-                                }
-                                Text(c.status).font(.caption2).foregroundStyle(.tertiary)
-
-                                HStack(spacing: 8) {
-                                    if c.isRunning {
-                                        Button("停止") { Task { await act(c.id, .stop) } }.buttonStyle(.bordered).controlSize(.mini)
-                                        Button("重启") { Task { await act(c.id, .restart) } }.buttonStyle(.bordered).controlSize(.mini)
-                                    } else {
-                                        Button("启动") { Task { await act(c.id, .start) } }.buttonStyle(.borderedProminent).controlSize(.mini)
-                                    }
-                                    Button("日志") { Task { await viewLogs(c) } }.buttonStyle(.bordered).controlSize(.mini)
-                                }
-                                .padding(.top, 2)
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    case .images:
-                        ForEach(overview.images) { img in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(img.fullName).font(.subheadline.weight(.semibold))
-                                    Text("\(img.id) · \(img.createdSince)").font(.caption2).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Text(img.size).font(.caption.monospacedDigit())
-                            }
-                        }
-                    case .volumes:
-                        ForEach(overview.volumes) { vol in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(vol.name).font(.subheadline.weight(.semibold))
-                                Text("\(vol.driver) · \(vol.mountpoint)").font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    case .networks:
-                        ForEach(overview.networks) { net in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(net.name).font(.subheadline.weight(.semibold))
-                                    Text("\(net.driver) · \(net.scope)").font(.caption2).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Text(String(net.id.prefix(12))).font(.caption2.monospaced())
-                            }
-                        }
-                    case .compose:
-                        ForEach(overview.composeProjects) { proj in
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack {
-                                    Text(proj.name).font(.headline)
-                                    Spacer()
-                                    Text(proj.status).font(.caption).foregroundStyle(.green)
-                                }
-                                Text(proj.configFiles).font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("Docker 管理")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button("关闭") { dismiss() }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
             }
         }
         .sheet(isPresented: Binding(get: { logsText != nil }, set: { if !$0 { logsText = nil } })) {
@@ -458,26 +406,240 @@ struct DockerManagerView: View {
                 }
             }
         }
-        .task { await load() }
+        .task(id: node.id) {
+            if supportsDocker {
+                await load()
+            } else {
+                isLoading = false
+            }
+        }
+    }
+
+    private var dockerContent: some View {
+        VStack(spacing: 0) {
+            if isEmbeddedInTab {
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "shippingbox.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(hex: "#06B6D4"))
+                        Text("Docker 容器")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if let overview {
+                            Text(overview.isServiceRunning ? "运行中 v\(overview.daemonVersion)" : "未运行")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(overview.isServiceRunning ? Color(hex: "#16A34A") : .red)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background((overview.isServiceRunning ? Color(hex: "#16A34A") : Color.red).opacity(0.12), in: Capsule())
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .monitoPillGlass()
+
+                    Spacer(minLength: 6)
+
+                    if supportsDocker {
+                        Button {
+                            Task { await load() }
+                        } label: {
+                            Group {
+                                if isLoading {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                            }
+                            .frame(width: 36, height: 36)
+                            .monitoPillGlass()
+                        }
+                        .disabled(isLoading)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+            }
+
+            if !supportsDocker {
+                ContentUnavailableView(
+                    "当前节点不支持容器管理",
+                    systemImage: "shippingbox",
+                    description: Text(node.osKind == .windows ? "Windows 节点暂未开启远程 Docker 容器管理。" : "当前面板或节点未开启远程命令执行权限。")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Picker("Docker 模块", selection: $section) {
+                    ForEach(DockerSection.allCases) { sec in
+                        Text(sec.rawValue).tag(sec)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+
+                if isLoading && overview == nil {
+                    Spacer()
+                    ProgressView("正在读取 Docker 状态...")
+                    Spacer()
+                } else if let errorMessage {
+                    VStack(spacing: 12) {
+                        ContentUnavailableView("无法读取 Docker", systemImage: "shippingbox", description: Text(errorMessage))
+                        Button("重试") {
+                            Task { await load() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let overview {
+                    List {
+                        if !isEmbeddedInTab {
+                            SwiftUI.Section {
+                                HStack {
+                                    Label("Docker 服务", systemImage: "shippingbox.fill")
+                                    Spacer()
+                                    Text(overview.isServiceRunning ? "运行中 v\(overview.daemonVersion)" : "未运行")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(overview.isServiceRunning ? .green : .red)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+
+                        switch section {
+                        case .containers:
+                            if overview.containers.isEmpty {
+                                Text("暂无容器")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(overview.containers) { c in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack(spacing: 8) {
+                                            Circle().fill(c.isRunning ? .green : .gray).frame(width: 8, height: 8)
+                                            Text(c.name)
+                                                .font(.headline)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            Spacer(minLength: 6)
+                                            Text(c.state)
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .fixedSize()
+                                        }
+                                        Text(c.image)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if !c.ports.isEmpty {
+                                            Text(c.ports)
+                                                .font(.caption2)
+                                                .foregroundStyle(.blue)
+                                                .lineLimit(2)
+                                        }
+                                        Text(c.status)
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(1)
+
+                                        HStack(spacing: 8) {
+                                            if c.isRunning {
+                                                Button("停止") { Task { await act(c.id, .stop) } }.buttonStyle(.bordered).controlSize(.mini)
+                                                Button("重启") { Task { await act(c.id, .restart) } }.buttonStyle(.bordered).controlSize(.mini)
+                                            } else {
+                                                Button("启动") { Task { await act(c.id, .start) } }.buttonStyle(.borderedProminent).controlSize(.mini)
+                                            }
+                                            Button("日志") { Task { await viewLogs(c) } }.buttonStyle(.bordered).controlSize(.mini)
+                                        }
+                                        .padding(.top, 2)
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                        case .images:
+                            ForEach(overview.images) { img in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(img.fullName).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                                        Text("\(img.id) · \(img.createdSince)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer(minLength: 6)
+                                    Text(img.size).font(.caption.monospacedDigit()).lineLimit(1).fixedSize()
+                                }
+                            }
+                        case .volumes:
+                            ForEach(overview.volumes) { vol in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(vol.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                    Text("\(vol.driver) · \(vol.mountpoint)").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                        case .networks:
+                            ForEach(overview.networks) { net in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(net.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                        Text("\(net.driver) · \(net.scope)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer(minLength: 6)
+                                    Text(String(net.id.prefix(12))).font(.caption2.monospaced()).lineLimit(1).fixedSize()
+                                }
+                            }
+                        case .compose:
+                            ForEach(overview.composeProjects) { proj in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
+                                        Text(proj.name).font(.headline).lineLimit(1)
+                                        Spacer(minLength: 6)
+                                        Text(proj.status).font(.caption).foregroundStyle(.green).lineLimit(1).fixedSize()
+                                    }
+                                    Text(proj.configFiles).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                        }
+                    }
+                    .scrollContentBackground(isEmbeddedInTab ? .hidden : .automatic)
+                    .contentMargins(.bottom, isEmbeddedInTab ? 90 : 16, for: .scrollContent)
+                }
+            }
+        }
     }
 
     private func load() async {
         isLoading = true
         errorMessage = nil
-        guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        defer { isLoading = false }
+        guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else {
+            errorMessage = "未找到所属面板配置"
+            return
+        }
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             overview = try await adapter.fetchDockerOverview(node: node, secrets: secrets)
         } catch {
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func act(_ id: String, _ action: DockerContainerAction) async {
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         try? await adapter.performDockerAction(node: node, containerID: id, action: action, secrets: secrets)
         await load()
@@ -485,7 +647,11 @@ struct DockerManagerView: View {
 
     private func viewLogs(_ container: DockerContainerInfo) async {
         guard let panel = appState.panels.first(where: { $0.id == node.panelId }) else { return }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         logsTitle = "\(container.name) 日志"
         logsText = (try? await adapter.fetchDockerLogs(node: node, containerID: container.id, tail: 200, secrets: secrets)) ?? "无法获取日志"

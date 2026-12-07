@@ -70,7 +70,16 @@ public final class AppState: ObservableObject {
     @Published public var selectedPanelID: UUID? // nil = All panels
     @Published public var nodesByPanel: [UUID: [ServerNode]] = [:]
     @Published public var connectionStates: [UUID: ConnectionState] = [:]
-    @Published public var appearance: AppearanceSettings = AppearanceSettings()
+    @Published public var initialTelemetryPanelIDs: Set<UUID> = []
+    @Published public var appearance: AppearanceSettings = AppearanceSettings() {
+        didSet {
+            syncNetworkSettings()
+            if oldValue.requestTimeoutSeconds != appearance.requestTimeoutSeconds
+                || oldValue.customHeaders != appearance.customHeaders {
+                reconnectAllStreams()
+            }
+        }
+    }
     @Published public var snippets: [TerminalSnippet] = TerminalSnippet.defaults
     @Published public var inbox: [InboxNotification] = []
     @Published public var webdavTargets: [WebDAVSyncTarget] = []
@@ -89,6 +98,7 @@ public final class AppState: ObservableObject {
     @Published public var pendingHostKeyChallenge: SSHHostKeyChallenge?
 
     private var streamTasks: [UUID: Task<Void, Never>] = [:]
+    private var lastBackgroundedAt: Date?
     private let storageURL: URL
 
     public init() {
@@ -100,6 +110,7 @@ public final class AppState: ObservableObject {
         }
 
         loadFromDisk()
+        syncNetworkSettings()
         if panels.isEmpty {
             let demoPanel = PanelConfig(
                 name: "演示环境 (Komari)",
@@ -111,6 +122,13 @@ public final class AppState: ObservableObject {
             saveToDisk()
         }
         startAllStreams()
+    }
+
+    private func syncNetworkSettings() {
+        NetworkSettingsStore.shared.update(
+            timeoutSeconds: appearance.requestTimeoutSeconds,
+            customHeaders: appearance.enabledCustomHeaderDictionary
+        )
     }
 
     // MARK: - Derived Properties
@@ -181,12 +199,23 @@ public final class AppState: ObservableObject {
         nodesByPanel[node.panelId]?.first(where: { $0.id == node.id }) ?? node
     }
 
+    public func hasReceivedInitialTelemetry(for panelID: UUID) -> Bool {
+        initialTelemetryPanelIDs.contains(panelID)
+    }
+
     public func applyDetailedNode(_ detailed: ServerNode) {
         guard var list = nodesByPanel[detailed.panelId],
               let idx = list.firstIndex(where: { $0.id == detailed.id }) else {
             return
         }
         var current = list[idx]
+        if detailed.metrics.updatedAt > current.metrics.updatedAt {
+            let existingLatency = current.metrics.latencyMs
+            current.metrics = detailed.metrics
+            if current.metrics.latencyMs == nil {
+                current.metrics.latencyMs = existingLatency
+            }
+        }
         current.cpuHistory = Self.mergeSamples(historical: detailed.cpuHistory, live: current.cpuHistory, maxCount: 90)
         current.ramHistory = Self.mergeSamples(historical: detailed.ramHistory, live: current.ramHistory, maxCount: 90)
         current.netHistory = Self.mergeSamples(historical: detailed.netHistory, live: current.netHistory, maxCount: 90)
@@ -202,6 +231,29 @@ public final class AppState: ObservableObject {
         list[idx] = current
         nodesByPanel[detailed.panelId] = list
         publishWidgetSnapshots()
+    }
+
+    public func refreshNodeDetail(_ node: ServerNode) async -> ServerNode {
+        guard let panel = panels.first(where: { $0.id == node.panelId }) else {
+            return latestNode(for: node)
+        }
+        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        let current = latestNode(for: node)
+        if let fetched = try? await adapter.fetchNodeDetail(node: current, secrets: secrets) {
+            applyDetailedNode(fetched)
+            return latestNode(for: fetched)
+        }
+        return current
+    }
+
+    public func fetchProcesses(for node: ServerNode) async throws -> [ProcessInfoItem] {
+        guard let panel = panels.first(where: { $0.id == node.panelId }) else {
+            throw PanelAdapterError.invalidURL
+        }
+        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        return try await adapter.fetchProcesses(node: latestNode(for: node), secrets: secrets)
     }
 
     public static func mergePingTaskLists(
@@ -358,6 +410,45 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func reconnectAllStreams() {
+        let visibleIDs = Set(visiblePanels.map(\.id))
+        for (panelID, task) in streamTasks where !visibleIDs.contains(panelID) {
+            task.cancel()
+            streamTasks.removeValue(forKey: panelID)
+        }
+        for panel in visiblePanels {
+            startStream(for: panel)
+        }
+    }
+
+    public func ensureStreamRunning(for panelID: UUID) {
+        guard let panel = panels.first(where: { $0.id == panelID && $0.isEnabled }) else { return }
+        if streamTasks[panelID] == nil || connectionStates[panelID]?.isExpiredOrFailed == true {
+            startStream(for: panel)
+        }
+    }
+
+    public func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            lastBackgroundedAt = Date()
+        case .active:
+            let wasBackgrounded = lastBackgroundedAt != nil
+            lastBackgroundedAt = nil
+            if wasBackgrounded {
+                reconnectAllStreams()
+            } else {
+                for panel in visiblePanels where streamTasks[panel.id] == nil || connectionStates[panel.id] != .connected {
+                    startStream(for: panel)
+                }
+            }
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
     public func restartStream(for panelID: UUID) {
         streamTasks[panelID]?.cancel()
         streamTasks.removeValue(forKey: panelID)
@@ -374,10 +465,17 @@ public final class AppState: ObservableObject {
 
     public func refreshPanel(_ panel: PanelConfig) async {
         let adapter = PanelAdapterFactory.makeAdapter(for: panel)
-        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
+            if panel.authMode == .credentials, (secrets?.sessionCookie ?? "").isEmpty {
+                if let refreshed = try? await adapter.authenticate(secrets: secrets) {
+                    secrets = refreshed
+                    try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                }
+            }
             let nodes = try await adapter.fetchNodes(secrets: secrets)
             nodesByPanel[panel.id] = mergeIncomingNodes(nodes, into: panel.id)
+            initialTelemetryPanelIDs.insert(panel.id)
             connectionStates[panel.id] = .connected
             publishWidgetSnapshots()
         } catch let err as PanelAdapterError {
@@ -398,9 +496,21 @@ public final class AppState: ObservableObject {
             guard let self else { return }
             let adapter = PanelAdapterFactory.makeAdapter(for: panel)
             var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
-            if let refreshed = try? await adapter.authenticate(secrets: secrets) {
-                secrets = refreshed
-                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+            do {
+                if let refreshed = try await adapter.authenticate(secrets: secrets) {
+                    secrets = refreshed
+                    try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                }
+            } catch let err as PanelAdapterError {
+                switch err {
+                case .sessionExpired(let msg), .authenticationRequired(let msg):
+                    self.connectionStates[panel.id] = .expired(msg)
+                    return
+                default:
+                    break
+                }
+            } catch {
+                // Transient error during initial auth — let stream loop retry with backoff
             }
             await adapter.streamRealtimeUpdates(
                 secrets: secrets,
@@ -408,6 +518,7 @@ public final class AppState: ObservableObject {
                     Task { @MainActor in
                         guard let self else { return }
                         self.nodesByPanel[panel.id] = self.mergeIncomingNodes(nodes, into: panel.id)
+                        self.initialTelemetryPanelIDs.insert(panel.id)
                         self.publishWidgetSnapshots()
                         if self.appearance.enableExpiryReminders {
                             Task {
@@ -432,6 +543,7 @@ public final class AppState: ObservableObject {
     // MARK: - Panel CRUD
 
     public func addOrUpdatePanel(_ panel: PanelConfig, secrets: PanelSecrets?) async {
+        PanelCookieJarRegistry.shared.reset(for: panel.id)
         if let secrets {
             try? await KeychainStore.shared.saveSecrets(secrets, for: panel.id)
         }
@@ -447,9 +559,11 @@ public final class AppState: ObservableObject {
     public func deletePanel(_ panelID: UUID) {
         streamTasks[panelID]?.cancel()
         streamTasks.removeValue(forKey: panelID)
+        PanelCookieJarRegistry.shared.reset(for: panelID)
         panels.removeAll { $0.id == panelID }
         nodesByPanel.removeValue(forKey: panelID)
         connectionStates.removeValue(forKey: panelID)
+        initialTelemetryPanelIDs.remove(panelID)
         if selectedPanelID == panelID { selectedPanelID = nil }
         Task { await KeychainStore.shared.deleteSecrets(for: panelID) }
         saveToDisk()
@@ -564,6 +678,7 @@ public final class AppState: ObservableObject {
         self.panels = payload.panels
         self.appearance = payload.appearance
         self.snippets = payload.snippets
+        syncNetworkSettings()
         if let map = payload.secretsByPanelID {
             for (idStr, sec) in map {
                 if let uuid = UUID(uuidString: idStr) {
@@ -573,6 +688,77 @@ public final class AppState: ObservableObject {
         }
         saveToDisk()
         startAllStreams()
+    }
+
+    public func toggleVnStat(for nodeID: String) {
+        if appearance.vnstatEnabledNodeIDs.contains(nodeID) {
+            appearance.vnstatEnabledNodeIDs.remove(nodeID)
+        } else {
+            appearance.vnstatEnabledNodeIDs.insert(nodeID)
+        }
+        saveToDisk()
+    }
+
+    public func setVnStatEnabled(_ enabled: Bool, for nodeID: String) {
+        if enabled {
+            appearance.vnstatEnabledNodeIDs.insert(nodeID)
+        } else {
+            appearance.vnstatEnabledNodeIDs.remove(nodeID)
+        }
+        saveToDisk()
+    }
+
+    public func vnStatEnabledCount(for panelID: UUID) -> Int {
+        let nodeIDs = Set((nodesByPanel[panelID] ?? []).map(\.id))
+        return appearance.vnstatEnabledNodeIDs.filter { nodeIDs.contains($0) }.count
+    }
+
+    public func performManualSync() async -> String {
+        let payload = await buildSyncPayload()
+        var syncedDestinations: [String] = []
+        var errors: [String] = []
+
+        if appearance.enableiCloudSync {
+            if await iCloudSyncService.shared.isAvailable() {
+                do {
+                    try await iCloudSyncService.shared.upload(payload: payload)
+                    syncedDestinations.append("iCloud")
+                } catch {
+                    errors.append("iCloud: \(error.localizedDescription)")
+                }
+            } else {
+                errors.append("iCloud 不可用")
+            }
+        }
+
+        if appearance.enableWebDAVSync {
+            let enabledTargets = webdavTargets.filter(\.isEnabled)
+            for target in enabledTargets {
+                let pwd = await KeychainStore.shared.loadWebDAVPassword(for: target.id) ?? ""
+                do {
+                    try await WebDAVSyncService.shared.upload(payload: payload, to: target, password: pwd)
+                    if let idx = webdavTargets.firstIndex(where: { $0.id == target.id }) {
+                        webdavTargets[idx].lastSyncedAt = Date()
+                    }
+                    syncedDestinations.append(target.name)
+                } catch {
+                    errors.append("\(target.name): \(error.localizedDescription)")
+                }
+            }
+        }
+
+        if !syncedDestinations.isEmpty {
+            appearance.lastSyncedAt = Date()
+            saveToDisk()
+            if errors.isEmpty {
+                return "已同步至：\(syncedDestinations.joined(separator: "、"))"
+            }
+            return "部分同步成功（\(syncedDestinations.joined(separator: "、"))），失败：\(errors.joined(separator: "；"))"
+        }
+        if !errors.isEmpty {
+            return errors.joined(separator: "；")
+        }
+        return "请先开启 iCloud 或配置并启用 WebDAV 同步"
     }
 
     // MARK: - Widget Publishing
@@ -651,5 +837,6 @@ public final class AppState: ObservableObject {
         self.snippets = snap.snippets.isEmpty ? TerminalSnippet.defaults : snap.snippets
         self.inbox = snap.inbox
         self.webdavTargets = snap.webdavTargets
+        syncNetworkSettings()
     }
 }

@@ -3,12 +3,17 @@ import SwiftUI
 @main
 struct MonitoApp: App {
     @StateObject private var appState = AppState()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             RootDashboardView()
                 .environmentObject(appState)
                 .preferredColorScheme(appState.appearance.themeMode.colorScheme)
+                .modifier(OptionalLocaleModifier(locale: appState.appearance.appLanguage.locale))
+                .onChange(of: scenePhase) { _, newPhase in
+                    appState.handleScenePhase(newPhase)
+                }
                 .alert(
                     appState.pendingHostKeyChallenge?.isChangedKey == true
                         ? "SSH 主机密钥已变更（安全警告）"
@@ -32,6 +37,18 @@ struct MonitoApp: App {
                         Text("首次连接 \(challenge.host):\(challenge.port)\n指纹: \(challenge.newFingerprintSHA256)")
                     }
                 }
+        }
+    }
+}
+
+private struct OptionalLocaleModifier: ViewModifier {
+    let locale: Locale?
+
+    func body(content: Content) -> some View {
+        if let locale {
+            content.environment(\.locale, locale)
+        } else {
+            content
         }
     }
 }

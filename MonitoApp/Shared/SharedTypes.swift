@@ -91,6 +91,7 @@ public enum PanelType: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 public enum CardStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case gradient
     case full
     case collapsed
     case widgetGlass
@@ -100,6 +101,7 @@ public enum CardStyle: String, Codable, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
+        case .gradient: return "渐变"
         case .full: return "完整展示"
         case .collapsed: return "折叠紧凑"
         case .widgetGlass: return "小组件毛玻璃"
@@ -109,16 +111,96 @@ public enum CardStyle: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 public enum FlagStyle: String, Codable, CaseIterable, Identifiable, Sendable {
-    case circle
     case square
+    case circle
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .circle: return "圆形（默认）"
         case .square: return "方形"
+        case .circle: return "圆形"
         }
+    }
+}
+
+public enum FileViewMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case list
+    case grid
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .list: return "列表视图"
+        case .grid: return "网格视图"
+        }
+    }
+}
+
+public enum PingDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case swipe
+    case list
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .swipe: return "左右切换"
+        case .list: return "平铺列表"
+        }
+    }
+}
+
+public enum AppIconStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+}
+
+public enum AppLanguageMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case zhHans
+    case en
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .zhHans: return "简体中文"
+        case .en: return "English"
+        }
+    }
+
+    public var locale: Locale? {
+        switch self {
+        case .system: return nil
+        case .zhHans: return Locale(identifier: "zh-Hans")
+        case .en: return Locale(identifier: "en")
+        }
+    }
+}
+
+public struct CustomHTTPHeader: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var value: String
+    public var isEnabled: Bool
+
+    public init(id: UUID = UUID(), name: String, value: String, isEnabled: Bool = true) {
+        self.id = id
+        self.name = name
+        self.value = value
+        self.isEnabled = isEnabled
     }
 }
 
@@ -286,6 +368,30 @@ public enum Formatters {
         if gb < 1024 { return String(format: "%.2f GB", gb) }
         let tb = gb / 1024
         return String(format: "%.2f TB", tb)
+    }
+
+    public static func bytesCompact(_ count: Int64) -> String {
+        let absCount = Double(max(0, count))
+        if absCount < 1024 { return "\(Int(absCount)) B" }
+        let kb = absCount / 1024
+        if kb < 1024 { return String(format: kb >= 10 ? "%.0f KB" : "%.1f KB", kb) }
+        let mb = kb / 1024
+        if mb < 1024 { return String(format: mb >= 10 ? "%.0f MB" : "%.1f MB", mb) }
+        let gb = mb / 1024
+        if gb < 1024 { return String(format: gb >= 10 ? "%.0f GB" : "%.1f GB", gb) }
+        let tb = gb / 1024
+        return String(format: tb >= 10 ? "%.0f TB" : "%.1f TB", tb)
+    }
+
+    public static func speedCompact(_ bytesPerSec: Int64) -> String {
+        let val = Double(max(0, bytesPerSec))
+        if val < 1024 { return "\(Int(val))B/s" }
+        let kb = val / 1024
+        if kb < 1024 { return String(format: kb >= 100 ? "%.0fKB/s" : "%.1fKB/s", kb) }
+        let mb = kb / 1024
+        if mb < 1024 { return String(format: "%.1fMB/s", mb) }
+        let gb = mb / 1024
+        return String(format: "%.1fGB/s", gb)
     }
 
     public static func speed(_ bytesPerSec: Int64) -> String {

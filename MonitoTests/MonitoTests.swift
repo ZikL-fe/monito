@@ -222,5 +222,279 @@ final class MonitoTests: XCTestCase {
         XCTAssertEqual(merged[0].latestMs, 44)
         XCTAssertEqual(merged[0].history.count, 1)
         XCTAssertEqual(merged[0].p99Ms, 49)
+
+        let incomingZeroStats = [
+            PingTaskSummary(id: 1, name: "电信 CT", type: "icmp", target: "", intervalSeconds: 60, latestMs: -1, avgMs: 0, minMs: 0, maxMs: 0, lossPercent: 100)
+        ]
+        let preserved = AppState.mergePingTaskLists(existing: existing, incoming: incomingZeroStats, preferIncomingStats: false)
+        XCTAssertEqual(preserved[0].latestMs, 42)
+        XCTAssertEqual(preserved[0].avgMs, 40)
+    }
+
+    func testKomariURLNormalizationAndWebsocketBaseURL() {
+        let bareIPPort = PanelConfig(name: "Local", type: .komari, baseURL: "192.168.1.10:25774/komari/?foo=1#top")
+        XCTAssertFalse(bareIPPort.hasExplicitScheme)
+        XCTAssertEqual(bareIPPort.normalizedBaseURL, "http://192.168.1.10:25774/komari")
+        XCTAssertEqual(bareIPPort.websocketBaseURL, "ws://192.168.1.10:25774/komari")
+
+        let domain = PanelConfig(name: "Prod", type: .komari, baseURL: "probe.example.com/sub/")
+        XCTAssertFalse(domain.hasExplicitScheme)
+        XCTAssertEqual(domain.normalizedBaseURL, "https://probe.example.com/sub")
+        XCTAssertEqual(domain.websocketBaseURL, "wss://probe.example.com/sub")
+
+        let wsExplicit = PanelConfig(name: "WS", type: .komari, baseURL: "WSS://panel.example.com/v1/")
+        XCTAssertTrue(wsExplicit.hasExplicitScheme)
+        XCTAssertEqual(wsExplicit.normalizedBaseURL, "https://panel.example.com/v1")
+        XCTAssertEqual(wsExplicit.websocketBaseURL, "wss://panel.example.com/v1")
+
+        let localhost = PanelConfig(name: "Loopback", type: .komari, baseURL: "localhost:8080")
+        XCTAssertEqual(localhost.normalizedBaseURL, "http://localhost:8080")
+
+        let ipv6 = PanelConfig(name: "V6", type: .komari, baseURL: "[::1]:25774/")
+        XCTAssertEqual(ipv6.normalizedBaseURL, "http://[::1]:25774")
+    }
+
+    func testPanelHTTPClientCustomHeadersAndTimeoutPropagation() {
+        defer {
+            NetworkSettingsStore.shared.update(timeoutSeconds: 30, customHeaders: [:])
+        }
+        NetworkSettingsStore.shared.update(
+            timeoutSeconds: 45,
+            customHeaders: ["CF-Access-Client-Id": "global-id", "X-Shared": "from-global"]
+        )
+
+        let panelID = UUID()
+        let panelHeaders = ["X-Shared": "from-panel", "X-Panel-Key": "panel-val"]
+        let client = PanelHTTPClient(
+            allowInsecureTLS: true,
+            panelID: panelID,
+            timeoutSeconds: nil,
+            customHeaders: panelHeaders
+        )
+        XCTAssertEqual(client.effectiveTimeout, 45)
+
+        let url = URL(string: "https://panel.example.com:8443/api/rpc2")!
+        let secrets = PanelSecrets(apiKey: "secret-token", sessionCookie: "session_token=abc123; theme=dark")
+        let req = client.buildURLRequest(
+            url: url,
+            method: "POST",
+            headers: ["x-panel-key": "from-request", "X-Trace": "1"],
+            body: Data("{}".utf8),
+            secrets: secrets,
+            extraCookies: ["temp_key": "share-xyz"],
+            isWebSocket: true
+        )
+
+        XCTAssertEqual(req.timeoutInterval, 45)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Origin"), "https://panel.example.com:8443")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "CF-Access-Client-Id"), "global-id")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Shared"), "from-panel")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "x-panel-key"), "from-request")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Trace"), "1")
+
+        let cookieHeader = req.value(forHTTPHeaderField: "Cookie") ?? ""
+        XCTAssertTrue(cookieHeader.contains("session_token=abc123"))
+        XCTAssertTrue(cookieHeader.contains("temp_key=share-xyz"))
+
+        // Explicit timeout clamping (5...120)
+        let clampedLow = PanelHTTPClient(timeoutSeconds: 1)
+        let clampedHigh = PanelHTTPClient(timeoutSeconds: 300)
+        XCTAssertEqual(clampedLow.effectiveTimeout, 5)
+        XCTAssertEqual(clampedHigh.effectiveTimeout, 120)
+
+        // Cookie jar isolation per panel ID
+        let otherPanelID = UUID()
+        let jarA = PanelCookieJarRegistry.shared.cookieStorage(for: panelID)
+        let jarB = PanelCookieJarRegistry.shared.cookieStorage(for: otherPanelID)
+        XCTAssertFalse(jarA === jarB)
+    }
+
+    @MainActor
+    func testAppStateAppearancePropagatesToNetworkSettingsStore() {
+        defer {
+            NetworkSettingsStore.shared.update(timeoutSeconds: 30, customHeaders: [:])
+        }
+        let appState = AppState()
+        appState.appearance.requestTimeoutSeconds = 55
+        appState.appearance.customHeaders = [
+            CustomHTTPHeader(name: "CF-Access-Client-Secret", value: "top-secret", isEnabled: true),
+            CustomHTTPHeader(name: "X-Disabled", value: "ignored", isEnabled: false)
+        ]
+
+        XCTAssertEqual(NetworkSettingsStore.shared.timeoutSeconds, 55)
+        XCTAssertEqual(NetworkSettingsStore.shared.customHeaders["CF-Access-Client-Secret"], "top-secret")
+        XCTAssertNil(NetworkSettingsStore.shared.customHeaders["X-Disabled"])
+    }
+
+    func testKomariPingTaskPairingAndMetadataPreservation() {
+        let rawTasks: [[String: Any]] = [
+            ["id": 10, "name": "全局节点", "type": "icmp", "target": "1.1.1.1", "interval": 60, "clients": []],
+            ["id": 20, "name": "香港专用", "type": "tcp", "target": "8.8.8.8", "interval": 30, "clients": ["hk-1"]]
+        ]
+        let u2Tasks = KomariAdapter.parsePingTasks(from: rawTasks, filterNodeUUID: "jp-1")
+        XCTAssertEqual(u2Tasks.map(\.id), [10])
+
+        let hkTasks = KomariAdapter.parsePingTasks(from: rawTasks, filterNodeUUID: "hk-1")
+        XCTAssertEqual(hkTasks.map(\.id), [10, 20])
+
+        let flattened = KomariAdapter.flattenWSReport([
+            "cpu": ["usage": 32.5],
+            "ram": ["used": 1024, "total": 4096],
+            "network": ["up": 500, "down": 1500, "totalUp": 10_000, "totalDown": 20_000],
+            "connections": ["tcp": 42, "udp": 7]
+        ])
+        XCTAssertEqual(flattened["cpu"] as? Double, 32.5)
+        XCTAssertEqual(flattened["ram"] as? Int, 1024)
+        XCTAssertEqual(flattened["net_out"] as? Int, 500)
+        XCTAssertEqual(flattened["net_in"] as? Int, 1500)
+        XCTAssertEqual(flattened["connections"] as? Int, 42)
+        XCTAssertEqual(flattened["connections_udp"] as? Int, 7)
+
+        let panelID = UUID()
+        let historyPoint = MetricSample(timestamp: Date().addingTimeInterval(-30), value: 18.0)
+        let pingHistory = [PingPoint(time: Date().addingTimeInterval(-60), latencyMs: 28)]
+        let existingNode = ServerNode(
+            id: "node-1",
+            panelId: panelID,
+            remoteID: "node-1",
+            name: "Tokyo",
+            metrics: NodeMetrics(cpuPercent: 18, latencyMs: 28),
+            cpuHistory: [historyPoint],
+            pingTasks: [PingTaskSummary(id: 10, name: "全局节点", type: "icmp", target: "1.1.1.1", intervalSeconds: 60, latestMs: 28, avgMs: 28, minMs: 28, maxMs: 28, lossPercent: 0, history: pingHistory)]
+        )
+        let incomingMetadata = ServerNode(
+            id: "node-1",
+            panelId: panelID,
+            remoteID: "node-1",
+            name: "Tokyo-Renamed",
+            metrics: NodeMetrics(cpuPercent: 22, latencyMs: nil)
+        )
+        let mergedNodes = KomariAdapter.mergeMetadataPreservingHistory(existing: [existingNode], incoming: [incomingMetadata])
+        XCTAssertEqual(mergedNodes.count, 1)
+        XCTAssertEqual(mergedNodes[0].name, "Tokyo-Renamed")
+        XCTAssertEqual(mergedNodes[0].cpuHistory.count, 1)
+        XCTAssertEqual(mergedNodes[0].pingTasks.count, 1)
+        XCTAssertEqual(mergedNodes[0].metrics.latencyMs, 28)
+    }
+
+    func testCardStyleGradientAndSettingsRoundTripCompatibility() throws {
+        XCTAssertEqual(CardStyle.gradient.rawValue, "gradient")
+        XCTAssertEqual(CardStyle.gradient.title, "渐变")
+
+        // Default AppearanceSettings should match IMG_0147-0149 defaults
+        let defaults = AppearanceSettings()
+        XCTAssertEqual(defaults.cardStyle, .gradient)
+        XCTAssertEqual(defaults.flagStyle, .square)
+        XCTAssertEqual(defaults.requestTimeoutSeconds, 30)
+        XCTAssertEqual(defaults.collapseCards, false)
+        XCTAssertEqual(defaults.fileViewMode, .list)
+        XCTAssertEqual(defaults.pingDisplayMode, .swipe)
+        XCTAssertEqual(defaults.appIconStyle, .light)
+        XCTAssertEqual(defaults.appLanguage, .system)
+        XCTAssertEqual(defaults.expiryReminderDays, [7, 3, 1, 0])
+        XCTAssertEqual(defaults.expiryReminderTimeMinutes, 540)
+        XCTAssertTrue(defaults.enableTrafficStatsCard)
+
+        // Legacy payload missing newly added keys must decode cleanly with safe defaults
+        let legacyJSON = #"{"themeMode":"dark","cardStyle":"full","requestTimeoutSeconds":250}"#
+        let decodedLegacy = try JSONDecoder().decode(AppearanceSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.themeMode, .dark)
+        XCTAssertEqual(decodedLegacy.cardStyle, .full)
+        XCTAssertEqual(decodedLegacy.flagStyle, .square)
+        XCTAssertEqual(decodedLegacy.requestTimeoutSeconds, 120)
+        XCTAssertEqual(decodedLegacy.customHeaders, [])
+        XCTAssertEqual(decodedLegacy.pingDisplayMode, .swipe)
+
+        // Full round-trip encoding/decoding
+        var configured = AppearanceSettings()
+        configured.cardStyle = .gradient
+        configured.flagStyle = .circle
+        configured.collapseCards = true
+        configured.fileViewMode = .grid
+        configured.pingDisplayMode = .list
+        configured.appIconStyle = .dark
+        configured.appLanguage = .zhHans
+        configured.requestTimeoutSeconds = 45
+        configured.customHeaders = [CustomHTTPHeader(name: "Authorization", value: "Bearer abc", isEnabled: true)]
+        configured.vnstatEnabledNodeIDs = ["panel:node-1"]
+        let encoded = try JSONEncoder().encode(configured)
+        let roundTripped = try JSONDecoder().decode(AppearanceSettings.self, from: encoded)
+        XCTAssertEqual(roundTripped, configured)
+        XCTAssertEqual(roundTripped.enabledCustomHeaderDictionary["Authorization"], "Bearer abc")
+
+        // Legacy PanelConfig missing customHeaders
+        let legacyPanelJSON = #"{"name":"Komari","type":"komari","baseURL":"https://demo.example.com"}"#
+        let decodedPanel = try JSONDecoder().decode(PanelConfig.self, from: Data(legacyPanelJSON.utf8))
+        XCTAssertEqual(decodedPanel.name, "Komari")
+        XCTAssertEqual(decodedPanel.customHeaders, [])
+        XCTAssertTrue(decodedPanel.isEnabled)
+    }
+
+    func testPanelAdapterStreamReauthAndReconnectRecovery() async {
+        let panel = PanelConfig(name: "Mock", type: .komari, baseURL: "https://mock.local", authMode: .credentials, username: "admin")
+        let adapter = MockRecoveryAdapter(panel: panel)
+
+        actor Collector {
+            var states: [ConnectionState] = []
+            var nodeBatches: [[ServerNode]] = []
+            func addState(_ s: ConnectionState) { states.append(s) }
+            func addNodes(_ n: [ServerNode]) { nodeBatches.append(n) }
+            func snapshot() -> ([ConnectionState], [[ServerNode]]) { (states, nodeBatches) }
+        }
+        let collector = Collector()
+
+        let task = Task {
+            await adapter.streamRealtimeUpdates(
+                secrets: PanelSecrets(password: "pass"),
+                onUpdate: { nodes in Task { await collector.addNodes(nodes) } },
+                onStateChange: { state in Task { await collector.addState(state) } }
+            )
+        }
+
+        // Wait until the mock adapter reaches connected state after re-auth + transient error recovery
+        for _ in 0..<40 {
+            let (_, batches) = await collector.snapshot()
+            if !batches.isEmpty { break }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        task.cancel()
+        _ = await task.result
+
+        let (states, batches) = await collector.snapshot()
+        XCTAssertTrue(states.contains(.reconnecting))
+        XCTAssertTrue(states.contains(.connected))
+        XCTAssertEqual(batches.first?.first?.name, "Recovered-Node")
+    }
+}
+
+private final class MockRecoveryAdapter: PanelAdapter, @unchecked Sendable {
+    let panel: PanelConfig
+    private let lock = NSLock()
+    private var attempt = 0
+
+    init(panel: PanelConfig) {
+        self.panel = panel
+    }
+
+    func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? {
+        var next = secrets ?? PanelSecrets()
+        next.sessionCookie = "refreshed_cookie"
+        return next
+    }
+
+    func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode] {
+        lock.lock()
+        attempt += 1
+        let current = attempt
+        lock.unlock()
+
+        if current == 1 {
+            throw PanelAdapterError.sessionExpired("cookie expired")
+        }
+        if current == 2 && secrets?.sessionCookie != "refreshed_cookie" {
+            throw PanelAdapterError.authenticationRequired("missing refreshed cookie")
+        }
+        return [ServerNode(id: "r1", panelId: panel.id, remoteID: "r1", name: "Recovered-Node")]
     }
 }

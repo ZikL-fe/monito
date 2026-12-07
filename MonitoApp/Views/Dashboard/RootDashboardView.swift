@@ -1,67 +1,60 @@
 import SwiftUI
 
+enum DashboardRootTab: Hashable {
+    case nodes
+    case settings
+}
+
 struct RootDashboardView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
+    @State private var activeTab: DashboardRootTab = .nodes
     @State private var isShowingAddPanel = false
-    @State private var isShowingSettings = false
     @State private var isShowingInbox = false
     @State private var isShowingSearch = false
     @State private var selectedNode: ServerNode?
 
     var body: some View {
         NavigationStack {
-            ZStack(alignment: .bottomTrailing) {
+            ZStack(alignment: .bottom) {
                 Color.monitoCanvasBackground
                     .ignoresSafeArea()
 
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        headerToolbar
-                        panelStatusBanner
-
-                        if appState.appearance.showAggregatedTraffic {
-                            aggregatedTrafficBanner
-                        }
-
-                        if appState.availableGroups.count > 1 {
-                            groupFilterBar
-                        }
-
-                        if appState.filteredNodes.isEmpty {
-                            emptyStateView
-                        } else {
-                            nodesGridOrList
-                        }
+                Group {
+                    switch activeTab {
+                    case .nodes:
+                        nodesTabContent
+                    case .settings:
+                        SettingsView(isEmbeddedInTab: true)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 96)
                 }
-                .refreshable {
-                    await appState.refreshAllNow()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Floating suspended terminal pill (positioned above bottom tab capsule)
+                if activeTab == .nodes && !appState.terminalSessions.isEmpty {
+                    HStack {
+                        Spacer()
+                        floatingTerminalPill
+                    }
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 76)
                 }
 
-                // Floating suspended terminal pill
-                if !appState.terminalSessions.isEmpty {
-                    floatingTerminalPill
-                        .padding(.trailing, 18)
-                        .padding(.bottom, 18)
-                }
+                // Bottom floating 2-tab glass capsule: 节点 | 设置
+                bottomTabCapsule
+                    .padding(.bottom, 10)
             }
-            .navigationBarHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $selectedNode) { node in
                 NodeDetailContainerView(initialNode: node)
             }
             .sheet(isPresented: $isShowingAddPanel) {
                 AddPanelSheet()
             }
-            .sheet(isPresented: $isShowingSettings) {
-                SettingsView()
-            }
             .sheet(isPresented: $isShowingInbox) {
-                InboxView()
+                InboxView(isModal: true)
             }
             .sheet(isPresented: $appState.isFloatingTerminalPresented) {
                 if let session = appState.terminalSessions.first(where: { $0.id == appState.activeTerminalSessionID }) ?? appState.terminalSessions.first {
@@ -80,72 +73,135 @@ struct RootDashboardView: View {
         }
     }
 
-    // MARK: - Header Toolbar (Matches Poster 2)
+    // MARK: - Nodes Tab
 
-    private var headerToolbar: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Menu {
-                    Button {
-                        appState.selectedPanelID = nil
-                    } label: {
-                        Label("全部面板 (\(appState.panels.count))", systemImage: appState.selectedPanelID == nil ? "checkmark" : "square.stack.3d.up")
-                    }
-                    Divider()
-                    ForEach(appState.panels) { panel in
-                        Button {
-                            appState.selectedPanelID = panel.id
-                        } label: {
-                            Label("\(panel.name) (\(panel.type.displayName))", systemImage: appState.selectedPanelID == panel.id ? "checkmark" : panel.type.symbolName)
-                        }
-                    }
-                    Divider()
-                    Button {
-                        isShowingAddPanel = true
-                    } label: {
-                        Label("添加面板 / SSH 主机", systemImage: "plus.circle")
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: currentPanel?.type.symbolName ?? "square.stack.3d.up.fill")
-                            .foregroundStyle(.blue)
-                        Text(currentPanel?.name ?? "Monito")
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .monitoPillGlass()
+    private var nodesTabContent: some View {
+        ScrollView {
+            LazyVStack(spacing: 14) {
+                headerToolbar
+
+                if isShowingSearch {
+                    searchBar
                 }
 
-                Spacer()
+                panelStatusBanner
 
+                if appState.availableGroups.count > 1 {
+                    groupFilterBar
+                }
+
+                if appState.filteredNodes.isEmpty {
+                    if shouldShowColdStartSkeletons {
+                        skeletonNodesGridOrList
+                    } else {
+                        emptyStateView
+                    }
+                } else {
+                    nodesGridOrList
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 96)
+        }
+        .refreshable {
+            await appState.refreshAllNow()
+        }
+    }
+
+    // MARK: - Header Toolbar (Matches IMG_0145 & IMG_0146)
+
+    private var headerToolbar: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Menu {
+                Button {
+                    appState.selectedPanelID = nil
+                } label: {
+                    Label("全部面板 (\(appState.panels.count))", systemImage: appState.selectedPanelID == nil ? "checkmark" : "square.stack.3d.up")
+                }
+                Divider()
+                ForEach(appState.panels) { panel in
+                    Button {
+                        appState.selectedPanelID = panel.id
+                    } label: {
+                        Label("\(panel.name) (\(panel.type.displayName))", systemImage: appState.selectedPanelID == panel.id ? "checkmark" : panel.type.symbolName)
+                    }
+                }
+                Divider()
                 Button {
                     isShowingAddPanel = true
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 38, height: 38)
-                        .monitoPillGlass()
+                    Label("添加面板 / SSH 主机", systemImage: "plus.circle")
                 }
-                .fixedSize()
+            } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    MonitoBrandLogoView()
 
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(headerPanelDisplayName)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+
+                        if appState.appearance.showAggregatedTraffic {
+                            Text("↓\(Formatters.speedCompact(appState.totalDownloadBps)) ↑\(Formatters.speedCompact(appState.totalUploadBps))")
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.72)
+                        } else {
+                            let onlineCount = appState.allNodes.filter(\.isOnline).count
+                            Text("\(onlineCount)/\(appState.allNodes.count) 在线")
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 6)
+
+            // Circular + button
+            Button {
+                isShowingAddPanel = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 38, height: 38)
+                    .background(headerControlBackground, in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(headerControlBorder, lineWidth: 0.8)
+                    )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 8, x: 0, y: 2)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+
+            // Combined rounded pill [🔍 | ...]
+            HStack(spacing: 0) {
                 Button {
                     withAnimation(.snappy) {
                         isShowingSearch.toggle()
                         if !isShowingSearch { appState.searchText = "" }
                     }
                 } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 38, height: 38)
-                        .monitoPillGlass()
+                    Image(systemName: isShowingSearch ? "xmark" : "magnifyingglass")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(isShowingSearch ? Color.blue : Color.primary)
+                        .frame(width: 40, height: 38)
+                        .contentShape(Rectangle())
                 }
-                .fixedSize()
+                .buttonStyle(.plain)
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 1, height: 18)
 
                 Menu {
                     Menu("排序方式") {
@@ -157,7 +213,7 @@ struct RootDashboardView: View {
                             }
                         }
                     }
-                    Menu("卡片样式") {
+                    Menu("卡片外观") {
                         ForEach(CardStyle.allCases) { style in
                             Button {
                                 appState.appearance.cardStyle = style
@@ -169,60 +225,95 @@ struct RootDashboardView: View {
                     }
                     Divider()
                     Button {
+                        Task { await appState.refreshAllNow() }
+                    } label: {
+                        Label("立即刷新", systemImage: "arrow.clockwise")
+                    }
+                    Button {
                         isShowingInbox = true
                     } label: {
                         Label(
                             appState.unreadInboxCount > 0 ? "通知收件箱 (\(appState.unreadInboxCount))" : "通知收件箱",
-                            systemImage: "tray.full"
+                            systemImage: "bell"
                         )
                     }
                     Button {
-                        isShowingSettings = true
+                        withAnimation(.snappy) {
+                            activeTab = .settings
+                        }
                     } label: {
-                        Label("外观与同步设置", systemImage: "gearshape")
+                        Label("设置与同步", systemImage: "gearshape")
                     }
                 } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "ellipsis")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 38, height: 38)
-                            .monitoPillGlass()
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 40, height: 38)
+                            .contentShape(Rectangle())
                         if appState.unreadInboxCount > 0 {
                             Circle()
                                 .fill(.red)
-                                .frame(width: 9, height: 9)
-                                .offset(x: -2, y: 2)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -7, y: 7)
                         }
                     }
                 }
-                .fixedSize()
             }
-
-            if isShowingSearch {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("搜索节点名称、地区、IP、分组...", text: $appState.searchText)
-                        .textFieldStyle(.plain)
-                    if !appState.searchText.isEmpty {
-                        Button {
-                            appState.searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .monitoCard(cornerRadius: 14)
-            }
+            .background(headerControlBackground, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(headerControlBorder, lineWidth: 0.8)
+            )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 8, x: 0, y: 2)
+            .fixedSize()
         }
+        .padding(.vertical, 2)
+    }
+
+    private var headerControlBackground: AnyShapeStyle {
+        colorScheme == .dark
+            ? AnyShapeStyle(Color(.secondarySystemGroupedBackground))
+            : AnyShapeStyle(Color.white.opacity(0.95))
+    }
+
+    private var headerControlBorder: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.06)
+    }
+
+    private var headerPanelDisplayName: String {
+        if let currentPanel {
+            return currentPanel.name
+        }
+        if appState.visiblePanels.count == 1, let only = appState.visiblePanels.first {
+            return only.type == .komari ? "Komari" : only.name
+        }
+        return "全部面板"
     }
 
     private var currentPanel: PanelConfig? {
         guard let id = appState.selectedPanelID else { return nil }
         return appState.panels.first(where: { $0.id == id })
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("搜索节点名称、地区、IP、分组...", text: $appState.searchText)
+                .textFieldStyle(.plain)
+            if !appState.searchText.isEmpty {
+                Button {
+                    appState.searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .monitoCard(cornerRadius: 14)
     }
 
     // MARK: - Panel Connection Banner
@@ -264,49 +355,7 @@ struct RootDashboardView: View {
         }
     }
 
-    // MARK: - Aggregated Traffic Banner (v1.2.0)
-
-    private var aggregatedTrafficBanner: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 4) {
-                Circle().fill(.blue).frame(width: 7, height: 7)
-                Text("总下载")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text(Formatters.speed(appState.totalDownloadBps))
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-            Divider().frame(height: 14)
-            HStack(spacing: 4) {
-                Circle().fill(.green).frame(width: 7, height: 7)
-                Text("总上传")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text(Formatters.speed(appState.totalUploadBps))
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-            Spacer(minLength: 4)
-            let onlineCount = appState.allNodes.filter(\.isOnline).count
-            Text("\(onlineCount)/\(appState.allNodes.count) 在线")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .monitoCard(cornerRadius: 16, isGlass: appState.appearance.enableLiquidGlass)
-    }
-
-    // MARK: - Group Filter Chips (v1.2.2)
+    // MARK: - Group Filter Chips
 
     private var groupFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -335,20 +384,47 @@ struct RootDashboardView: View {
     private var nodesGridOrList: some View {
         let columns = horizontalSizeClass == .regular
             ? [GridItem(.adaptive(minimum: 340), spacing: 14)]
-            : [GridItem(.flexible(), spacing: 12)]
+            : [GridItem(.flexible(), spacing: 13)]
 
-        return LazyVGrid(columns: columns, spacing: 12) {
-            ForEach(appState.filteredNodes) { node in
+        return LazyVGrid(columns: columns, spacing: 13) {
+            ForEach(Array(appState.filteredNodes.enumerated()), id: \.element.id) { idx, node in
                 Button {
                     selectedNode = node
                 } label: {
                     NodeCardRouterView(
                         node: node,
+                        index: idx,
                         appearance: appState.appearance,
-                        connectionState: appState.connectionStates[node.panelId] ?? .idle
+                        connectionState: appState.connectionStates[node.panelId] ?? .idle,
+                        hasInitialTelemetry: appState.hasReceivedInitialTelemetry(for: node.panelId)
                     )
                 }
                 .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var shouldShowColdStartSkeletons: Bool {
+        guard appState.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              appState.selectedGroup == "全部",
+              !appState.visiblePanels.isEmpty else {
+            return false
+        }
+        return appState.visiblePanels.contains { panel in
+            let state = appState.connectionStates[panel.id] ?? .idle
+            return !appState.hasReceivedInitialTelemetry(for: panel.id)
+                && (state == .idle || state == .connecting)
+        }
+    }
+
+    private var skeletonNodesGridOrList: some View {
+        let columns = horizontalSizeClass == .regular
+            ? [GridItem(.adaptive(minimum: 340), spacing: 14)]
+            : [GridItem(.flexible(), spacing: 13)]
+
+        return LazyVGrid(columns: columns, spacing: 13) {
+            ForEach(0..<4, id: \.self) { idx in
+                GradientSkeletonPlaceholderCard(index: idx, flagStyle: appState.appearance.flagStyle)
             }
         }
     }
@@ -372,6 +448,68 @@ struct RootDashboardView: View {
         .padding(32)
         .frame(maxWidth: .infinity)
         .monitoCard(cornerRadius: 22)
+    }
+
+    // MARK: - Bottom Floating 2-Tab Glass Capsule (IMG_0145, IMG_0147)
+
+    private var bottomTabCapsule: some View {
+        HStack(spacing: 4) {
+            tabPillButton(
+                tab: .nodes,
+                title: "节点",
+                systemImage: "list.bullet.rectangle.portrait",
+                activeImage: "list.bullet.rectangle.portrait.fill"
+            )
+            tabPillButton(
+                tab: .settings,
+                title: "设置",
+                systemImage: "gearshape",
+                activeImage: "gearshape.fill"
+            )
+        }
+        .padding(5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.65), lineWidth: 0.9)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 6)
+    }
+
+    private func tabPillButton(
+        tab: DashboardRootTab,
+        title: String,
+        systemImage: String,
+        activeImage: String
+    ) -> some View {
+        let isActive = activeTab == tab
+        return Button {
+            withAnimation(.snappy(duration: 0.22)) {
+                activeTab = tab
+            }
+        } label: {
+            VStack(spacing: 2.5) {
+                Image(systemName: isActive ? activeImage : systemImage)
+                    .font(.system(size: 16, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(isActive ? Color(hex: "#2563EB") : Color.primary.opacity(0.62))
+            .padding(.horizontal, 24)
+            .padding(.vertical, 7)
+            .background {
+                if isActive {
+                    Capsule()
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.82))
+                        .shadow(color: Color.black.opacity(0.05), radius: 3, x: 0, y: 1)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var floatingTerminalPill: some View {

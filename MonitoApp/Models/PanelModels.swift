@@ -111,6 +111,7 @@ public struct PanelConfig: Codable, Identifiable, Hashable, Sendable {
     public var allowInsecureTLS: Bool
     public var isEnabled: Bool
     public var sshMetadata: SSHHostMetadata?
+    public var customHeaders: [CustomHTTPHeader]
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -126,6 +127,7 @@ public struct PanelConfig: Codable, Identifiable, Hashable, Sendable {
         allowInsecureTLS: Bool = false,
         isEnabled: Bool = true,
         sshMetadata: SSHHostMetadata? = nil,
+        customHeaders: [CustomHTTPHeader] = [],
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -140,19 +142,136 @@ public struct PanelConfig: Codable, Identifiable, Hashable, Sendable {
         self.allowInsecureTLS = allowInsecureTLS
         self.isEnabled = isEnabled
         self.sshMetadata = sshMetadata
+        self.customHeaders = customHeaders
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case type
+        case baseURL
+        case authMode
+        case username
+        case veid
+        case tempShareToken
+        case allowInsecureTLS
+        case isEnabled
+        case sshMetadata
+        case customHeaders
+        case createdAt
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        type = try c.decode(PanelType.self, forKey: .type)
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        authMode = try c.decodeIfPresent(AuthMode.self, forKey: .authMode) ?? .guest
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        veid = try c.decodeIfPresent(String.self, forKey: .veid) ?? ""
+        tempShareToken = try c.decodeIfPresent(String.self, forKey: .tempShareToken) ?? ""
+        allowInsecureTLS = try c.decodeIfPresent(Bool.self, forKey: .allowInsecureTLS) ?? false
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        sshMetadata = try c.decodeIfPresent(SSHHostMetadata.self, forKey: .sshMetadata)
+        customHeaders = try c.decodeIfPresent([CustomHTTPHeader].self, forKey: .customHeaders) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    public var customHeaderDictionary: [String: String] {
+        var result: [String: String] = [:]
+        for header in customHeaders where header.isEnabled {
+            let trimmedKey = header.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedValue = header.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                result[trimmedKey] = trimmedValue
+            }
+        }
+        return result
+    }
+
+    public var hasExplicitScheme: Bool {
+        let lower = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("http://")
+            || lower.hasPrefix("https://")
+            || lower.hasPrefix("ws://")
+            || lower.hasPrefix("wss://")
+    }
+
     public var normalizedBaseURL: String {
-        var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        Self.normalizeBaseURL(baseURL)
+    }
+
+    public static func normalizeBaseURL(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if let hashIdx = trimmed.firstIndex(of: "#") {
+            trimmed = String(trimmed[..<hashIdx])
+        }
+        if let queryIdx = trimmed.firstIndex(of: "?") {
+            trimmed = String(trimmed[..<queryIdx])
+        }
         while trimmed.hasSuffix("/") {
             trimmed.removeLast()
         }
-        if !trimmed.isEmpty && !trimmed.hasPrefix("http://") && !trimmed.hasPrefix("https://") {
-            trimmed = "https://" + trimmed
+        guard !trimmed.isEmpty else { return "" }
+
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") {
+            trimmed = "http://" + trimmed.dropFirst("http://".count)
+        } else if lower.hasPrefix("https://") {
+            trimmed = "https://" + trimmed.dropFirst("https://".count)
+        } else if lower.hasPrefix("ws://") {
+            trimmed = "http://" + trimmed.dropFirst("ws://".count)
+        } else if lower.hasPrefix("wss://") {
+            trimmed = "https://" + trimmed.dropFirst("wss://".count)
+        } else {
+            let scheme = shouldDefaultToHTTP(trimmed) ? "http://" : "https://"
+            trimmed = scheme + trimmed
+        }
+
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
         }
         return trimmed
+    }
+
+    private static func shouldDefaultToHTTP(_ hostAndMaybePort: String) -> Bool {
+        let hostPart = hostAndMaybePort.split(separator: "/", maxSplits: 1).first.map(String.init) ?? hostAndMaybePort
+        if hostPart.hasPrefix("[") {
+            return true
+        }
+        let pieces = hostPart.split(separator: ":", maxSplits: 1).map(String.init)
+        let host = pieces.first?.lowercased() ?? ""
+        let port = pieces.count > 1 ? Int(pieces[1]) : nil
+
+        if host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" {
+            return true
+        }
+        if let port, port != 443 {
+            // Bare IP literal + custom port (e.g. 192.168.1.10:25774 or 1.2.3.4:8080) defaults to http://
+            if isIPv4Address(host) || port == 80 {
+                return true
+            }
+        }
+        if isIPv4Address(host) {
+            return true
+        }
+        return false
+    }
+
+    private static func isIPv4Address(_ host: String) -> Bool {
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        return octets.allSatisfy { part in
+            guard let n = Int(part), n >= 0, n <= 255 else { return false }
+            return !part.isEmpty
+        }
     }
 
     public var websocketBaseURL: String {

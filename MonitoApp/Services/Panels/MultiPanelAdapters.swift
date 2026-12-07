@@ -7,10 +7,21 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
     public let isV1: Bool
     private let http: PanelHTTPClient
 
-    public init(panel: PanelConfig, isV1: Bool) {
+    public init(
+        panel: PanelConfig,
+        isV1: Bool,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
         self.isV1 = isV1
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
     }
 
     private func url(_ path: String) throws -> URL {
@@ -39,7 +50,16 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
 
     public func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode] {
         let endpoint = isV1 ? "/api/v1/server" : "/api/v1/server/list"
-        let (data, _) = try await http.request(url: try url(endpoint), secrets: secrets)
+        let data: Data
+        do {
+            (data, _) = try await http.request(url: try url(endpoint), secrets: secrets)
+        } catch PanelAdapterError.sessionExpired where isV1 && panel.authMode == .credentials {
+            let refreshed = try await authenticate(secrets: secrets)
+            if let refreshed {
+                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+            }
+            (data, _) = try await http.request(url: try url(endpoint), secrets: refreshed)
+        }
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PanelAdapterError.decodingError("哪吒面板返回格式异常")
         }
@@ -151,9 +171,19 @@ public final class NodeGetAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
 
-    public init(panel: PanelConfig) {
+    public init(
+        panel: PanelConfig,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
     }
 
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? { secrets }
@@ -162,7 +192,16 @@ public final class NodeGetAdapter: PanelAdapter, @unchecked Sendable {
         guard let url = URL(string: panel.normalizedBaseURL + "/api/nodes") else {
             throw PanelAdapterError.invalidURL
         }
-        let (data, _) = try await http.request(url: url, secrets: secrets)
+        let data: Data
+        do {
+            (data, _) = try await http.request(url: url, secrets: secrets)
+        } catch PanelAdapterError.sessionExpired where !(secrets?.password ?? "").isEmpty {
+            let refreshed = try await authenticate(secrets: secrets)
+            if let refreshed {
+                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+            }
+            (data, _) = try await http.request(url: url, secrets: refreshed)
+        }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = (json["data"] as? [[String: Any]]) ?? (json["nodes"] as? [[String: Any]]) else {
             return []
@@ -244,9 +283,19 @@ public final class DStatusAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
 
-    public init(panel: PanelConfig) {
+    public init(
+        panel: PanelConfig,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
     }
 
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? { secrets }
@@ -330,9 +379,19 @@ public final class BeszelAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
 
-    public init(panel: PanelConfig) {
+    public init(
+        panel: PanelConfig,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
     }
 
     private func url(_ path: String) throws -> URL {
@@ -362,15 +421,29 @@ public final class BeszelAdapter: PanelAdapter, @unchecked Sendable {
     }
 
     public func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode] {
-        var headers: [String: String] = [:]
-        if let token = secrets?.apiKey, !token.isEmpty {
-            headers["Authorization"] = token // PocketBase accepts raw token or Bearer
+        func perform(_ activeSecrets: PanelSecrets?) async throws -> Data {
+            var headers: [String: String] = [:]
+            if let token = activeSecrets?.apiKey, !token.isEmpty {
+                headers["Authorization"] = token // PocketBase accepts raw token or Bearer
+            }
+            let (data, _) = try await http.request(
+                url: try url("/api/collections/systems/records?perPage=200"),
+                headers: headers,
+                secrets: activeSecrets
+            )
+            return data
         }
-        let (data, _) = try await http.request(
-            url: try url("/api/collections/systems/records?perPage=200"),
-            headers: headers,
-            secrets: secrets
-        )
+
+        let data: Data
+        do {
+            data = try await perform(secrets)
+        } catch PanelAdapterError.sessionExpired where !panel.username.isEmpty && !(secrets?.password ?? "").isEmpty {
+            let refreshed = try await authenticate(secrets: secrets)
+            if let refreshed {
+                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+            }
+            data = try await perform(refreshed)
+        }
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let items = root["items"] as? [[String: Any]] else {
             return []
@@ -456,9 +529,19 @@ public final class BandwagonAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
 
-    public init(panel: PanelConfig) {
+    public init(
+        panel: PanelConfig,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
     }
 
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? { secrets }
@@ -568,9 +651,19 @@ public final class CFMonitorAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
 
-    public init(panel: PanelConfig) {
+    public init(
+        panel: PanelConfig,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
     }
 
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? { secrets }
@@ -670,9 +763,19 @@ public final class JijianAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     private let http: PanelHTTPClient
 
-    public init(panel: PanelConfig) {
+    public init(
+        panel: PanelConfig,
+        timeoutSeconds: TimeInterval? = nil,
+        customHeaders: [String: String] = [:]
+    ) {
         self.panel = panel
-        self.http = PanelHTTPClient(allowInsecureTLS: panel.allowInsecureTLS)
+        let merged = panel.customHeaderDictionary.merging(customHeaders) { _, rhs in rhs }
+        self.http = PanelHTTPClient(
+            allowInsecureTLS: panel.allowInsecureTLS,
+            panelID: panel.id,
+            timeoutSeconds: timeoutSeconds,
+            customHeaders: merged
+        )
     }
 
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? {
@@ -695,7 +798,16 @@ public final class JijianAdapter: PanelAdapter, @unchecked Sendable {
         guard let url = URL(string: panel.normalizedBaseURL + "/api/nodes") else {
             throw PanelAdapterError.invalidURL
         }
-        let (data, _) = try await http.request(url: url, secrets: secrets)
+        let data: Data
+        do {
+            (data, _) = try await http.request(url: url, secrets: secrets)
+        } catch PanelAdapterError.sessionExpired where !(secrets?.password ?? "").isEmpty {
+            let refreshed = try await authenticate(secrets: secrets)
+            if let refreshed {
+                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+            }
+            (data, _) = try await http.request(url: url, secrets: refreshed)
+        }
         let list: [[String: Any]]
         if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             list = arr

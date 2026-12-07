@@ -88,18 +88,107 @@ public struct WebDAVSyncTarget: Identifiable, Codable, Hashable, Sendable {
 
 public struct AppearanceSettings: Codable, Hashable, Sendable {
     public var themeMode: AppThemeMode = .system
-    public var cardStyle: CardStyle = .full
-    public var flagStyle: FlagStyle = .circle
+    public var cardStyle: CardStyle = .gradient
+    public var flagStyle: FlagStyle = .square
     public var showAggregatedTraffic: Bool = true
     public var showCPUTemperature: Bool = true
+    public var showPingAndLoss: Bool = true
+    public var collapseCards: Bool = false
+    public var fileViewMode: FileViewMode = .list
+    public var pingDisplayMode: PingDisplayMode = .swipe
+    public var appIconStyle: AppIconStyle = .light
+    public var appLanguage: AppLanguageMode = .system
     public var enableLiquidGlass: Bool = true
     public var enableExpiryReminders: Bool = true
     public var expiryReminderDaysBefore: Int = 7
+    public var expiryReminderDays: [Int] = [7, 3, 1, 0]
+    public var expiryReminderTimeMinutes: Int = 540
+    public var enableTrafficStatsCard: Bool = true
+    public var vnstatEnabledNodeIDs: Set<String> = []
     public var enableiCloudSync: Bool = false
+    public var enableWebDAVSync: Bool = false
+    public var lastSyncedAt: Date? = nil
     public var includeCredentialsInSync: Bool = true
+    public var requestTimeoutSeconds: Int = 30
+    public var customHeaders: [CustomHTTPHeader] = []
     public var webhookReceiveToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 
     public init() {}
+
+    public var enabledCustomHeaderDictionary: [String: String] {
+        var result: [String: String] = [:]
+        for header in customHeaders where header.isEnabled {
+            let trimmedKey = header.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedValue = header.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                result[trimmedKey] = trimmedValue
+            }
+        }
+        return result
+    }
+
+    public func isVnStatEnabled(for nodeID: String) -> Bool {
+        vnstatEnabledNodeIDs.contains(nodeID)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case themeMode
+        case cardStyle
+        case flagStyle
+        case showAggregatedTraffic
+        case showCPUTemperature
+        case showPingAndLoss
+        case collapseCards
+        case fileViewMode
+        case pingDisplayMode
+        case appIconStyle
+        case appLanguage
+        case enableLiquidGlass
+        case enableExpiryReminders
+        case expiryReminderDaysBefore
+        case expiryReminderDays
+        case expiryReminderTimeMinutes
+        case enableTrafficStatsCard
+        case vnstatEnabledNodeIDs
+        case enableiCloudSync
+        case enableWebDAVSync
+        case lastSyncedAt
+        case includeCredentialsInSync
+        case requestTimeoutSeconds
+        case customHeaders
+        case webhookReceiveToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        themeMode = try c.decodeIfPresent(AppThemeMode.self, forKey: .themeMode) ?? .system
+        cardStyle = try c.decodeIfPresent(CardStyle.self, forKey: .cardStyle) ?? .gradient
+        flagStyle = try c.decodeIfPresent(FlagStyle.self, forKey: .flagStyle) ?? .square
+        showAggregatedTraffic = try c.decodeIfPresent(Bool.self, forKey: .showAggregatedTraffic) ?? true
+        showCPUTemperature = try c.decodeIfPresent(Bool.self, forKey: .showCPUTemperature) ?? true
+        showPingAndLoss = try c.decodeIfPresent(Bool.self, forKey: .showPingAndLoss) ?? true
+        collapseCards = try c.decodeIfPresent(Bool.self, forKey: .collapseCards) ?? false
+        fileViewMode = try c.decodeIfPresent(FileViewMode.self, forKey: .fileViewMode) ?? .list
+        pingDisplayMode = try c.decodeIfPresent(PingDisplayMode.self, forKey: .pingDisplayMode) ?? .swipe
+        appIconStyle = try c.decodeIfPresent(AppIconStyle.self, forKey: .appIconStyle) ?? .light
+        appLanguage = try c.decodeIfPresent(AppLanguageMode.self, forKey: .appLanguage) ?? .system
+        enableLiquidGlass = try c.decodeIfPresent(Bool.self, forKey: .enableLiquidGlass) ?? true
+        enableExpiryReminders = try c.decodeIfPresent(Bool.self, forKey: .enableExpiryReminders) ?? true
+        expiryReminderDaysBefore = try c.decodeIfPresent(Int.self, forKey: .expiryReminderDaysBefore) ?? 7
+        expiryReminderDays = try c.decodeIfPresent([Int].self, forKey: .expiryReminderDays) ?? [7, 3, 1, 0]
+        expiryReminderTimeMinutes = try c.decodeIfPresent(Int.self, forKey: .expiryReminderTimeMinutes) ?? 540
+        enableTrafficStatsCard = try c.decodeIfPresent(Bool.self, forKey: .enableTrafficStatsCard) ?? true
+        vnstatEnabledNodeIDs = try c.decodeIfPresent(Set<String>.self, forKey: .vnstatEnabledNodeIDs) ?? []
+        enableiCloudSync = try c.decodeIfPresent(Bool.self, forKey: .enableiCloudSync) ?? false
+        enableWebDAVSync = try c.decodeIfPresent(Bool.self, forKey: .enableWebDAVSync) ?? false
+        lastSyncedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
+        includeCredentialsInSync = try c.decodeIfPresent(Bool.self, forKey: .includeCredentialsInSync) ?? true
+        let rawTimeout = try c.decodeIfPresent(Int.self, forKey: .requestTimeoutSeconds) ?? 30
+        requestTimeoutSeconds = min(120, max(5, rawTimeout))
+        customHeaders = try c.decodeIfPresent([CustomHTTPHeader].self, forKey: .customHeaders) ?? []
+        webhookReceiveToken = try c.decodeIfPresent(String.self, forKey: .webhookReceiveToken)
+            ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
 }
 
 public struct SyncSnapshotPayload: Codable, Sendable {

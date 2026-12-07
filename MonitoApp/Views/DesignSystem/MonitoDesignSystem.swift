@@ -27,6 +27,147 @@ public extension Color {
                 : UIColor(red: 0.965, green: 0.969, blue: 0.976, alpha: 1.0) // #F6F7F9
         })
     }
+
+    static var monitoCardBackground: Color {
+        Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor.secondarySystemGroupedBackground
+                : UIColor.white
+        })
+    }
+}
+
+public struct MonitoGradientPalette: Sendable {
+    public let topLeading: Color
+    public let bottomTrailing: Color
+    public let border: Color
+
+    public static let palettes: [MonitoGradientPalette] = [
+        // 1. Slate Navy (IMG_0145 card 1)
+        MonitoGradientPalette(
+            topLeading: Color(hex: "#1E2738"),
+            bottomTrailing: Color(hex: "#131926"),
+            border: Color.white.opacity(0.11)
+        ),
+        // 2. Deep Indigo (IMG_0145 card 2)
+        MonitoGradientPalette(
+            topLeading: Color(hex: "#27246C"),
+            bottomTrailing: Color(hex: "#1A174C"),
+            border: Color.white.opacity(0.14)
+        ),
+        // 3. Forest Emerald (IMG_0145 card 3)
+        MonitoGradientPalette(
+            topLeading: Color(hex: "#27614B"),
+            bottomTrailing: Color(hex: "#1A4636"),
+            border: Color.white.opacity(0.14)
+        ),
+        // 4. Royal Purple (IMG_0145 card 4)
+        MonitoGradientPalette(
+            topLeading: Color(hex: "#67267D"),
+            bottomTrailing: Color(hex: "#4A185B"),
+            border: Color.white.opacity(0.15)
+        ),
+        // 5. Ocean Cobalt
+        MonitoGradientPalette(
+            topLeading: Color(hex: "#1E4268"),
+            bottomTrailing: Color(hex: "#132B47"),
+            border: Color.white.opacity(0.13)
+        ),
+        // 6. Midnight Plum
+        MonitoGradientPalette(
+            topLeading: Color(hex: "#4C244E"),
+            bottomTrailing: Color(hex: "#311635"),
+            border: Color.white.opacity(0.13)
+        )
+    ]
+
+    public static func palette(forIndex index: Int) -> MonitoGradientPalette {
+        palettes[abs(index) % palettes.count]
+    }
+}
+
+public struct MonitoBrandLogoView: View {
+    public init() {}
+
+    public var body: some View {
+        HStack(alignment: .center, spacing: 1.5) {
+            Text("M")
+                .font(.system(size: 28, weight: .black, design: .rounded))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color(hex: "#3B82F6"), Color(hex: "#6366F1"), Color(hex: "#8B5CF6")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            VStack(alignment: .leading, spacing: -3) {
+                Text("on")
+                Text("ito")
+            }
+            .font(.system(size: 13.5, weight: .heavy, design: .rounded))
+            .foregroundStyle(.primary)
+            .fixedSize()
+        }
+        .fixedSize()
+    }
+}
+
+public struct SkeletonShimmerPill: View {
+    public var width: CGFloat? = nil
+    public var height: CGFloat = 13
+    public var isDarkSurface: Bool = true
+    @State private var isAnimating = false
+
+    public init(width: CGFloat? = nil, height: CGFloat = 13, isDarkSurface: Bool = true) {
+        self.width = width
+        self.height = height
+        self.isDarkSurface = isDarkSurface
+    }
+
+    public var body: some View {
+        Capsule()
+            .fill(
+                isDarkSurface
+                    ? Color.white.opacity(isAnimating ? 0.22 : 0.11)
+                    : Color.primary.opacity(isAnimating ? 0.13 : 0.06)
+            )
+            .frame(width: width, height: height)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                    isAnimating = true
+                }
+            }
+    }
+}
+
+public struct SettingsIconBadge: View {
+    public let systemName: String
+    public let tint: Color
+    public var badgeText: String? = nil
+
+    public init(systemName: String, tint: Color, badgeText: String? = nil) {
+        self.systemName = systemName
+        self.tint = tint
+        self.badgeText = badgeText
+    }
+
+    public var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(0.13))
+                .frame(width: 32, height: 32)
+            if let badgeText {
+                Text(badgeText)
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(tint)
+            } else {
+                Image(systemName: systemName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+        }
+        .fixedSize()
+    }
 }
 
 public struct MonitoCardSurface: ViewModifier {
@@ -81,11 +222,14 @@ public struct FlagBadge: View {
 
     public var body: some View {
         let emoji = Formatters.flagEmoji(for: region)
+        let width = style == .square ? size * 1.22 : size
+        let height = style == .square ? size * 0.86 : size
         Text(emoji)
-            .font(.system(size: size * 0.72))
-            .frame(width: size, height: size)
-            .background(Color(.tertiarySystemFill))
-            .clipShape(style == .circle ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 7, style: .continuous)))
+            .font(.system(size: size * (style == .square ? 0.78 : 0.72)))
+            .frame(width: width, height: height)
+            .background(Color.primary.opacity(0.06))
+            .clipShape(style == .circle ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 5, style: .continuous)))
+            .fixedSize()
     }
 }
 
