@@ -76,14 +76,14 @@ jobs:
       - name: Resolve Swift Packages
         run: |
           xcodebuild -resolvePackageDependencies \
-            -project Monito.xcodeproj \
-            -scheme Monito \
+            -project ServerMonito.xcodeproj \
+            -scheme ServerMonito \
             -clonedSourcePackagesDirPath .spm-cache
 
       - name: Run Unit Tests (iOS Simulator)
         if: github.event_name == 'pull_request' || inputs.run_tests == true || contains(github.event.head_commit.message, '[test]')
         run: |
-          DEST_ID=$(xcodebuild -showdestinations -project Monito.xcodeproj -scheme Monito 2>/dev/null \
+          DEST_ID=$(xcodebuild -showdestinations -project ServerMonito.xcodeproj -scheme ServerMonito 2>/dev/null \
             | grep "platform:iOS Simulator" \
             | grep -v "placeholder" \
             | grep -E "iPhone" \
@@ -92,8 +92,8 @@ jobs:
 
           if [ -n "$DEST_ID" ]; then
             xcodebuild test \
-              -project Monito.xcodeproj \
-              -scheme Monito \
+              -project ServerMonito.xcodeproj \
+              -scheme ServerMonito \
               -destination "platform=iOS Simulator,id=$DEST_ID" \
               -derivedDataPath build/DerivedData \
               -clonedSourcePackagesDirPath .spm-cache \
@@ -105,12 +105,12 @@ jobs:
       - name: Build Unsigned Release Archive
         run: |
           xcodebuild archive \
-            -project Monito.xcodeproj \
-            -scheme Monito \
+            -project ServerMonito.xcodeproj \
+            -scheme ServerMonito \
             -configuration Release \
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
-            -archivePath build/Monito.xcarchive \
+            -archivePath build/ServerMonito.xcarchive \
             -derivedDataPath build/DerivedData \
             -clonedSourcePackagesDirPath .spm-cache \
             -jobs "$(sysctl -n hw.ncpu)" \
@@ -123,21 +123,21 @@ jobs:
       - name: Package Unsigned IPA
         run: |
           mkdir -p build/Payload
-          cp -r build/Monito.xcarchive/Products/Applications/Monito.app build/Payload/
+          cp -r build/ServerMonito.xcarchive/Products/Applications/ServerMonito.app build/Payload/
           cd build
-          zip -r -y Monito-unsigned.ipa Payload
-          ls -lh Monito-unsigned.ipa
+          zip -r -y ServerMonito-unsigned.ipa Payload
+          ls -lh ServerMonito-unsigned.ipa
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Monito-unsigned-ipa
-          path: build/Monito-unsigned.ipa
+          name: ServerMonito-unsigned-ipa
+          path: build/ServerMonito-unsigned.ipa
           retention-days: 30
 
       - name: Attach IPA to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
-          files: build/Monito-unsigned.ipa
+          files: build/ServerMonito-unsigned.ipa
           generate_release_notes: true

@@ -1,6 +1,6 @@
-# Monito (iOS 服务器监控客户端)
+# ServerMonito (iOS 服务器监控客户端)
 
-基于 SwiftUI（iOS 17.0+）实现的服务器监控与远程运维客户端，完整对标 **Monito - 服务器监控 (v1.2.4)** 功能，并通过 **GitHub Actions** 自动打包输出 **未签名 `.ipa`**。
+基于 SwiftUI（iOS 17.0+）实现的服务器监控与远程运维客户端，提供多面板聚合监控、实时与历史图表分析及远程运维能力，并通过 **GitHub Actions** 自动打包输出 **未签名 `.ipa`**。
 
 ## 主要功能
 
@@ -22,14 +22,14 @@
    ```bash
    git init
    git add .
-   git commit -m "Initial Monito iOS app"
+   git commit -m "Initial ServerMonito iOS app"
    git branch -M main
    git remote add origin https://github.com/<你的用户名>/<你的仓库名>.git
    git push -u origin main
    ```
 2. 推送后 GitHub Actions 会自动触发 `.github/workflows/build-ipa.yml`：
-   - 安装 `xcodegen` 并生成 `Monito.xcodeproj`
-   - 在 iOS Simulator 运行 `MonitoTests` 单元测试
-   - 编译 Release Archive 并打包为未签名 **`Monito-unsigned.ipa`**
-3. 打开仓库 **Actions** 页面 → 进入最新一次运行 → 在 **Artifacts** 中下载 `Monito-unsigned-ipa` 解压得到 `Monito-unsigned.ipa`。
+   - 安装 `xcodegen` 并生成 `ServerMonito.xcodeproj`
+   - 在 iOS Simulator 运行 `ServerMonitoTests` 单元测试
+   - 编译 Release Archive 并打包为未签名 **`ServerMonito-unsigned.ipa`**
+3. 打开仓库 **Actions** 页面 → 进入最新一次运行 → 在 **Artifacts** 中下载 `ServerMonito-unsigned-ipa` 解压得到 `ServerMonito-unsigned.ipa`。
 4. 使用 **AltStore / SideStore / Sideloadly / TrollStore** 安装到 iPhone 即可使用。

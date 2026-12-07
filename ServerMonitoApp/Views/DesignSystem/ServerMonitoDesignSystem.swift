@@ -1,0 +1,377 @@
+import SwiftUI
+
+public extension Color {
+    init(hex: String) {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&int)
+        let r, g, b, a: UInt64
+        switch cleaned.count {
+        case 6: (r, g, b, a) = (int >> 16, int >> 8 & 0xFF, int & 0xFF, 255)
+        case 8: (r, g, b, a) = (int >> 24, int >> 16 & 0xFF, int >> 8 & 0xFF, int & 0xFF)
+        default: (r, g, b, a) = (37, 99, 235, 255)
+        }
+        self.init(
+            .sRGB,
+            red: Double(r) / 255,
+            green: Double(g) / 255,
+            blue: Double(b) / 255,
+            opacity: Double(a) / 255
+        )
+    }
+
+    static var serverMonitoCanvasBackground: Color {
+        Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor.systemGroupedBackground
+                : UIColor(red: 0.965, green: 0.969, blue: 0.976, alpha: 1.0) // #F6F7F9
+        })
+    }
+
+    static var serverMonitoCardBackground: Color {
+        Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor.secondarySystemGroupedBackground
+                : UIColor.white
+        })
+    }
+}
+
+public struct ServerMonitoGradientPalette: Sendable {
+    public let topLeading: Color
+    public let bottomTrailing: Color
+    public let border: Color
+
+    public static let palettes: [ServerMonitoGradientPalette] = [
+        // 1. Slate Navy (IMG_0145 card 1)
+        ServerMonitoGradientPalette(
+            topLeading: Color(hex: "#1E2738"),
+            bottomTrailing: Color(hex: "#131926"),
+            border: Color.white.opacity(0.11)
+        ),
+        // 2. Deep Indigo (IMG_0145 card 2)
+        ServerMonitoGradientPalette(
+            topLeading: Color(hex: "#27246C"),
+            bottomTrailing: Color(hex: "#1A174C"),
+            border: Color.white.opacity(0.14)
+        ),
+        // 3. Forest Emerald (IMG_0145 card 3)
+        ServerMonitoGradientPalette(
+            topLeading: Color(hex: "#27614B"),
+            bottomTrailing: Color(hex: "#1A4636"),
+            border: Color.white.opacity(0.14)
+        ),
+        // 4. Royal Purple (IMG_0145 card 4)
+        ServerMonitoGradientPalette(
+            topLeading: Color(hex: "#67267D"),
+            bottomTrailing: Color(hex: "#4A185B"),
+            border: Color.white.opacity(0.15)
+        ),
+        // 5. Ocean Cobalt
+        ServerMonitoGradientPalette(
+            topLeading: Color(hex: "#1E4268"),
+            bottomTrailing: Color(hex: "#132B47"),
+            border: Color.white.opacity(0.13)
+        ),
+        // 6. Midnight Plum
+        ServerMonitoGradientPalette(
+            topLeading: Color(hex: "#4C244E"),
+            bottomTrailing: Color(hex: "#311635"),
+            border: Color.white.opacity(0.13)
+        )
+    ]
+
+    public static func palette(forIndex index: Int) -> ServerMonitoGradientPalette {
+        palettes[abs(index) % palettes.count]
+    }
+}
+
+public struct ServerMonitoBrandLogoView: View {
+    public init() {}
+
+    public var body: some View {
+        HStack(alignment: .center, spacing: 2.5) {
+            Text("S")
+                .font(.system(size: 27, weight: .black, design: .rounded))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color(hex: "#3B82F6"), Color(hex: "#6366F1"), Color(hex: "#8B5CF6")],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            VStack(alignment: .leading, spacing: -3) {
+                Text("erver")
+                Text("Monito")
+            }
+            .font(.system(size: 12, weight: .heavy, design: .rounded))
+            .foregroundStyle(.primary)
+            .fixedSize()
+        }
+        .fixedSize()
+    }
+}
+
+public struct SkeletonShimmerPill: View {
+    public var width: CGFloat? = nil
+    public var height: CGFloat = 13
+    public var isDarkSurface: Bool = true
+    @State private var isAnimating = false
+
+    public init(width: CGFloat? = nil, height: CGFloat = 13, isDarkSurface: Bool = true) {
+        self.width = width
+        self.height = height
+        self.isDarkSurface = isDarkSurface
+    }
+
+    public var body: some View {
+        Capsule()
+            .fill(
+                isDarkSurface
+                    ? Color.white.opacity(isAnimating ? 0.22 : 0.11)
+                    : Color.primary.opacity(isAnimating ? 0.13 : 0.06)
+            )
+            .frame(width: width, height: height)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                    isAnimating = true
+                }
+            }
+    }
+}
+
+public struct SettingsIconBadge: View {
+    public let systemName: String
+    public let tint: Color
+    public var badgeText: String? = nil
+
+    public init(systemName: String, tint: Color, badgeText: String? = nil) {
+        self.systemName = systemName
+        self.tint = tint
+        self.badgeText = badgeText
+    }
+
+    public var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(0.13))
+                .frame(width: 32, height: 32)
+            if let badgeText {
+                Text(badgeText)
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(tint)
+            } else {
+                Image(systemName: systemName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+        }
+        .fixedSize()
+    }
+}
+
+public struct ServerMonitoCardSurface: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var cornerRadius: CGFloat = 22
+    var isGlass: Bool = false
+
+    public func body(content: Content) -> some View {
+        content
+            .background {
+                if isGlass {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(colorScheme == .dark ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.white.opacity(0.92)))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.05), lineWidth: 0.8)
+                        )
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.045), radius: 10, x: 0, y: 3)
+                } else {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color.white)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.045), lineWidth: 0.8)
+                        )
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.04), radius: 10, x: 0, y: 3)
+                }
+            }
+    }
+}
+
+public extension View {
+    func serverMonitoCard(cornerRadius: CGFloat = 22, isGlass: Bool = false) -> some View {
+        modifier(ServerMonitoCardSurface(cornerRadius: cornerRadius, isGlass: isGlass))
+    }
+
+    func serverMonitoPillGlass() -> some View {
+        modifier(ServerMonitoLiquidGlassCapsuleModifier(shape: .capsule, shadowRadius: 10, shadowY: 3))
+    }
+
+    func serverMonitoLiquidGlassCapsule() -> some View {
+        modifier(ServerMonitoLiquidGlassCapsuleModifier(shape: .capsule, shadowRadius: 14, shadowY: 6))
+    }
+
+    func serverMonitoGlassCircle() -> some View {
+        modifier(ServerMonitoLiquidGlassCapsuleModifier(shape: .circle, shadowRadius: 12, shadowY: 4))
+    }
+}
+
+public enum ServerMonitoGlassShape: Sendable {
+    case capsule
+    case circle
+}
+
+public struct ServerMonitoGlassGroup<Content: View>: View {
+    public let spacing: CGFloat?
+    @ViewBuilder public let content: () -> Content
+
+    public init(spacing: CGFloat? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
+
+    public var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+}
+
+public struct ServerMonitoLiquidGlassCapsuleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var shape: ServerMonitoGlassShape = .capsule
+    var shadowRadius: CGFloat = 14
+    var shadowY: CGFloat = 6
+
+    public func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            switch shape {
+            case .capsule:
+                content.glassEffect(.regular.interactive(), in: .capsule)
+            case .circle:
+                content.glassEffect(.regular.interactive(), in: .circle)
+            }
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallbackBody(_ content: Content) -> some View {
+        switch shape {
+        case .capsule:
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
+                )
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: shadowRadius, x: 0, y: shadowY)
+        case .circle:
+            content
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
+                )
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: shadowRadius, x: 0, y: shadowY)
+        }
+    }
+}
+
+public struct FlagBadge: View {
+    public let region: String
+    public let style: FlagStyle
+    public var size: CGFloat = 28
+
+    public init(region: String, style: FlagStyle = .square, size: CGFloat = 28) {
+        self.region = region
+        self.style = style
+        self.size = size
+    }
+
+    public var body: some View {
+        RealFlagIconView(region: region, style: style, size: size)
+    }
+}
+
+public struct OnlineStatusPill: View {
+    public let isOnline: Bool
+    public var isExpired: Bool = false
+
+    public var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(pillColor)
+                .frame(width: 6, height: 6)
+            Text(labelText)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(pillColor)
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(pillColor.opacity(0.12), in: Capsule())
+    }
+
+    private var pillColor: Color {
+        if isExpired { return .orange }
+        return isOnline ? Color(hex: "#16A34A") : Color(hex: "#EF4444")
+    }
+
+    private var labelText: String {
+        if isExpired { return "已过期" }
+        return isOnline ? "在线" : "离线"
+    }
+}
+
+public struct RingGaugeView: View {
+    public let progress: Double // 0...1
+    public let centerText: String
+    public var tint: Color = Color(hex: "#10B981")
+    public var lineWidth: CGFloat = 7
+
+    public var body: some View {
+        ZStack {
+            Circle()
+                .stroke(tint.opacity(0.18), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: min(1, max(0, progress)))
+                .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Text(centerText)
+                .font(.subheadline.weight(.bold))
+                .monospacedDigit()
+        }
+    }
+}
+
+public struct OSDistroBadge: View {
+    public let osName: String
+    public var osKind: NodeOSKind? = nil
+    public var size: CGFloat = 18
+
+    public init(osName: String, osKind: NodeOSKind? = nil, size: CGFloat = 18) {
+        self.osName = osName
+        self.osKind = osKind
+        self.size = size
+    }
+
+    public var body: some View {
+        RealOSIconView(osName: osName, osKind: osKind, size: size)
+    }
+}
