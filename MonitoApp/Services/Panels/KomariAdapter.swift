@@ -15,6 +15,23 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     private let stateLock = NSLock()
     private var _resolvedBaseURL: String
     private var _cachedSecrets: PanelSecrets?
+    private var _unsupportedRPC2Methods: Set<String> = []
+    private var _cachedPingTaskDefs: (fetchedAt: Date, defs: [PingTaskDefinition])?
+
+    private static let pingTaskDefsTTL: TimeInterval = 300
+    private static let isoFormatterLock = NSLock()
+    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt
+    }()
+    private static let isoFormatterBasic: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt
+    }()
 
     public init(
         panel: PanelConfig,
@@ -63,6 +80,42 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     private func storeCachedSecrets(_ secrets: PanelSecrets?) {
         stateLock.lock()
         _cachedSecrets = secrets
+        stateLock.unlock()
+    }
+
+    public var supportsPingMetricStats: Bool {
+        !isRPC2MethodUnsupported("public:getPingMetricStats")
+    }
+
+    public var supportsQueryMetrics: Bool {
+        !isRPC2MethodUnsupported("public:queryMetrics")
+    }
+
+    func isRPC2MethodUnsupported(_ method: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _unsupportedRPC2Methods.contains(method)
+    }
+
+    func markRPC2MethodUnsupported(_ method: String) {
+        stateLock.lock()
+        _unsupportedRPC2Methods.insert(method)
+        stateLock.unlock()
+    }
+
+    private func cachedPingTaskDefinitionsIfFresh(now: Date = Date()) -> [PingTaskDefinition]? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let cached = _cachedPingTaskDefs,
+              now.timeIntervalSince(cached.fetchedAt) < Self.pingTaskDefsTTL else {
+            return nil
+        }
+        return cached.defs
+    }
+
+    private func storeCachedPingTaskDefinitions(_ defs: [PingTaskDefinition], now: Date = Date()) {
+        stateLock.lock()
+        _cachedPingTaskDefs = (now, defs)
         stateLock.unlock()
     }
 
@@ -203,6 +256,9 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     // MARK: - JSON-RPC2 Helper
 
     func callRPC2(method: String, params: [String: Any] = [:], secrets: PanelSecrets?) async throws -> Any {
+        if isRPC2MethodUnsupported(method) {
+            throw PanelAdapterError.unsupportedOperation("RPC2 method \(method) unsupported (cached -32601)")
+        }
         let url = try makeURL("/api/rpc2")
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
@@ -218,6 +274,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         if let err = root["error"] as? [String: Any] {
             let msg = (err["message"] as? String) ?? "RPC2 Error"
             let code = err["code"] as? Int ?? 0
+            if code == -32601 || msg.lowercased().contains("method not found") {
+                markRPC2MethodUnsupported(method)
+                throw PanelAdapterError.unsupportedOperation(msg)
+            }
             if code == -32001 || msg.lowercased().contains("unauthorized") {
                 throw PanelAdapterError.sessionExpired(msg)
             }
@@ -243,7 +303,8 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             var latestDict: [String: [String: Any]] = [:]
             var primaryError: Error?
 
-            // 1. Primary: Komari JSON-RPC2 (common:getNodes + common:getNodesLatestStatus)
+            // 1. Primary: Komari JSON-RPC2 (common:getNodes + common:getNodesLatestStatus + cached ping task defs in parallel)
+            async let pingTaskDefsTask = fetchPublicPingTaskDefinitionsWithClients(secrets: activeSecrets)
             do {
                 async let nodesRaw = callRPC2(method: "common:getNodes", params: [:], secrets: activeSecrets)
                 async let latestRaw = callRPC2(method: "common:getNodesLatestStatus", params: [:], secrets: activeSecrets)
@@ -283,7 +344,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 throw primaryError
             }
 
-            let pingTaskDefs = await fetchPublicPingTaskDefinitionsWithClients(secrets: activeSecrets)
+            let pingTaskDefs = await pingTaskDefsTask
 
             // If latestDict is empty (e.g. REST fallback or RPC2 latest status failed), try one-shot WS /api/clients snapshot
             if latestDict.isEmpty && !clientDicts.isEmpty {
@@ -299,9 +360,9 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 return mapKomariNode(clientDict: raw, statusDict: status, pingTasks: nodeTaskDefs)
             }
 
-            // Fallback per-node recent load if status metrics are still missing for any node
+            // Fallback per-node recent load ONLY for online nodes whose status metrics are genuinely missing
             await withTaskGroup(of: (Int, [[String: Any]]?).self) { group in
-                for idx in results.indices where results[idx].metrics.ramTotalBytes == 0 && results[idx].metrics.uptimeSeconds == 0 {
+                for idx in results.indices where results[idx].isOnline && results[idx].metrics.ramTotalBytes == 0 && results[idx].metrics.uptimeSeconds == 0 {
                     let uuid = results[idx].remoteID
                     group.addTask {
                         let recent = await self.fetchRecentLoadRecords(uuid: uuid, secrets: activeSecrets)
@@ -316,36 +377,57 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 }
             }
 
-            // Attach 1h ping stats concurrently for node cards & top latency badge
-            await withTaskGroup(of: (Int, [PingTaskSummary]?).self) { group in
-                for idx in results.indices {
-                    let uuid = results[idx].remoteID
-                    let existingTasks = results[idx].pingTasks
-                    let nodeTaskDefs = pingTaskDefs.filter { $0.applies(to: uuid) }.map(\.summary)
-                    group.addTask {
-                        let merged = await self.fetchBestPingSummaries(
-                            uuid: uuid,
-                            knownTasks: existingTasks,
-                            fallbackTaskDefs: nodeTaskDefs,
-                            hours: 1,
-                            includeHistory: false,
-                            secrets: activeSecrets
-                        )
-                        return (idx, merged)
+            // Do NOT block fetchNodes() on N× per-node fetchBestPingSummaries when common:getNodesLatestStatus
+            // already provides ping summaries (or on large panels). If none of the nodes received ping summaries
+            // from latestDict and public:getPingMetricStats is supported, attach lightweight stats concurrently.
+            let hasStatusPingSummaries = results.contains { !$0.pingTasks.isEmpty }
+            if !hasStatusPingSummaries && supportsPingMetricStats {
+                await withTaskGroup(of: (Int, [PingTaskSummary]?).self) { group in
+                    for idx in results.indices where results[idx].isOnline {
+                        let uuid = results[idx].remoteID
+                        let existingTasks = results[idx].pingTasks
+                        let nodeTaskDefs = pingTaskDefs.filter { $0.applies(to: uuid) }.map(\.summary)
+                        group.addTask {
+                            let stats = (try? await self.fetchPingMetricStats(
+                                uuid: uuid,
+                                tasks: existingTasks.isEmpty ? nodeTaskDefs : existingTasks,
+                                hours: 1,
+                                secrets: activeSecrets
+                            )) ?? []
+                            return (idx, stats.isEmpty ? nil : stats)
+                        }
                     }
-                }
-                for await (idx, stats) in group {
-                    if let stats, !stats.isEmpty {
-                        results[idx].pingTasks = stats
-                    }
-                    if let first = results[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
-                        results[idx].metrics.latencyMs = first.latestMs
+                    for await (idx, stats) in group {
+                        if let stats, !stats.isEmpty {
+                            results[idx].pingTasks = stats
+                        }
+                        if let first = results[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
+                            results[idx].metrics.latencyMs = first.latestMs
+                        }
                     }
                 }
             }
 
             return NodeOrderHelper.sortByWeight(results)
         }
+    }
+
+    private func fetchNodeMetadataOnly(secrets: PanelSecrets?) async -> [ServerNode] {
+        var clientDicts: [[String: Any]] = []
+        if let nodesAny = try? await callRPC2(method: "common:getNodes", params: [:], secrets: secrets) {
+            clientDicts = Self.extractNodeDicts(from: nodesAny)
+        } else if let restNodes = try? await fetchNodesViaREST(secrets: secrets) {
+            clientDicts = restNodes
+        }
+        guard !clientDicts.isEmpty else { return [] }
+        let pingTaskDefs = cachedPingTaskDefinitionsIfFresh() ?? []
+        let mapped = clientDicts.map { raw -> ServerNode in
+            let uuid = (raw["uuid"] as? String) ?? (raw["id"] as? String) ?? UUID().uuidString
+            let status = (raw["status"] as? [String: Any]) ?? [:]
+            let nodeTaskDefs = pingTaskDefs.filter { $0.applies(to: uuid) }.map(\.summary)
+            return mapKomariNode(clientDict: raw, statusDict: status, pingTasks: nodeTaskDefs)
+        }
+        return NodeOrderHelper.sortByWeight(mapped)
     }
 
     private func fetchNodesViaREST(secrets: PanelSecrets?) async throws -> [[String: Any]] {
@@ -406,11 +488,11 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         let activeSecrets = latestSecrets(fallback: secrets)
         var updated = node
 
-        // Fetch load/network history and ping tasks/history concurrently
+        // Real-time detail view uses 1h ping window (historical 6h/12h/1d/30d are queried via fetchNodeHistory)
         async let recentLoadTask = fetchRecentLoadRecords(uuid: node.remoteID, secrets: activeSecrets)
         async let pingTaskDefsTask = fetchPublicPingTaskDefinitions(filterNodeUUID: node.remoteID, secrets: activeSecrets)
-        async let pingStatsTask = try? fetchPingMetricStats(uuid: node.remoteID, tasks: node.pingTasks, hours: 6, secrets: activeSecrets)
-        async let pingRecordsTask = fetchPingRecordsBundle(uuid: node.remoteID, hours: 6, secrets: activeSecrets)
+        async let pingStatsTask = fetchPingMetricStatsIfSupported(uuid: node.remoteID, tasks: node.pingTasks, hours: 1, secrets: activeSecrets)
+        async let pingRecordsTask = fetchPingRecordsBundle(uuid: node.remoteID, hours: 1, secrets: activeSecrets)
 
         let (recentArr, taskDefs, statsSummaries, pingBundle) = await (recentLoadTask, pingTaskDefsTask, pingStatsTask, pingRecordsTask)
 
@@ -418,13 +500,17 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             updated = applyRecentRecords(recentArr, to: updated)
         }
 
+        let downsampledRecords = pingBundle.recordsByTask.mapValues { points in
+            Self.downsamplePingPoints(points, rangeHours: 1)
+        }
+
         let mergedPing = Self.mergePingSummaries(
             nodeUUID: node.remoteID,
             existing: node.pingTasks,
             taskDefs: taskDefs,
-            stats: statsSummaries ?? [],
+            stats: statsSummaries,
             bundleTasks: pingBundle.tasks,
-            recordsByTask: pingBundle.recordsByTask
+            recordsByTask: downsampledRecords
         )
 
         if !mergedPing.isEmpty {
@@ -434,6 +520,70 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             }
         }
         return updated
+    }
+
+    public func fetchNodeHistory(
+        node: ServerNode,
+        range: MetricTimeRange,
+        secrets: PanelSecrets?
+    ) async throws -> NodeHistorySnapshot? {
+        guard let hours = range.hours else { return nil }
+
+        return try await performWithRecovery(secrets: secrets) { activeSecrets in
+            async let loadRecordsTask = fetchHistoricalLoadRecords(uuid: node.remoteID, hours: hours, secrets: activeSecrets)
+            async let pingTaskDefsTask = fetchPublicPingTaskDefinitions(filterNodeUUID: node.remoteID, secrets: activeSecrets)
+            async let pingStatsTask = fetchPingMetricStatsIfSupported(uuid: node.remoteID, tasks: node.pingTasks, hours: hours, secrets: activeSecrets)
+            async let pingBundleTask = fetchPingRecordsBundle(uuid: node.remoteID, hours: hours, preferQueryMetrics: true, secrets: activeSecrets)
+
+            let (loadRecords, taskDefs, statsSummaries, pingBundle) = await (
+                loadRecordsTask,
+                pingTaskDefsTask,
+                pingStatsTask,
+                pingBundleTask
+            )
+
+            let parsedLoad = Self.extractLoadHistories(
+                from: loadRecords,
+                ramTotalBytes: node.metrics.ramTotalBytes,
+                swapTotalBytes: node.metrics.swapTotalBytes,
+                rangeHours: hours
+            )
+
+            let metadataHints = node.pingTasks.map { existing in
+                PingTaskSummary(
+                    id: existing.id,
+                    name: existing.name,
+                    type: existing.type,
+                    target: existing.target,
+                    intervalSeconds: existing.intervalSeconds,
+                    latestMs: -1,
+                    avgMs: 0,
+                    minMs: 0,
+                    maxMs: 0,
+                    lossPercent: 0
+                )
+            }
+
+            let historicalPingTasks = Self.buildHistoricalPingSummaries(
+                taskDefs: taskDefs.isEmpty ? metadataHints : taskDefs,
+                metadataHints: metadataHints,
+                stats: statsSummaries,
+                bundleTasks: pingBundle.tasks,
+                rawRecordsByTask: pingBundle.recordsByTask,
+                rangeHours: hours
+            )
+
+            return NodeHistorySnapshot(
+                range: range,
+                fetchedAt: Date(),
+                cpuHistory: parsedLoad.cpu,
+                ramHistory: parsedLoad.ram,
+                netHistory: parsedLoad.net,
+                connHistory: parsedLoad.conn,
+                loadHistory: parsedLoad.load,
+                pingTasks: historicalPingTasks
+            )
+        }
     }
 
     /// Single shared WebSocket connection (`/api/clients`) per Komari panel with HTTP fallback & watchdog.
@@ -489,6 +639,11 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
 
         var tickCount = 0
         var backoffSeconds: Double = 2.0
+        var pendingMetadataTask: Task<[ServerNode], Never>?
+
+        defer {
+            pendingMetadataTask?.cancel()
+        }
 
         while !Task.isCancelled {
             do {
@@ -537,9 +692,27 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                             ?? (payload["clients"] as? [String: [String: Any]])
                             ?? [:]
 
-                        if cachedNodes.isEmpty || (tickCount > 0 && tickCount % 24 == 0) {
-                            if let freshMetadata = try? await fetchNodes(secrets: latestSecrets(fallback: activeSecrets)), !freshMetadata.isEmpty {
+                        if cachedNodes.isEmpty {
+                            let freshMetadata = await fetchNodeMetadataOnly(secrets: latestSecrets(fallback: activeSecrets))
+                            if !freshMetadata.isEmpty {
                                 cachedNodes = Self.mergeMetadataPreservingHistory(existing: cachedNodes, incoming: freshMetadata)
+                            }
+                        } else if tickCount > 0 && tickCount % 24 == 0 && pendingMetadataTask == nil {
+                            let secretsSnapshot = latestSecrets(fallback: activeSecrets)
+                            pendingMetadataTask = Task { [weak self] in
+                                guard let self else { return [] }
+                                return await self.fetchNodeMetadataOnly(secrets: secretsSnapshot)
+                            }
+                        }
+
+                        if let task = pendingMetadataTask, task.isCancelled == false {
+                            // Non-blocking check: only await if we've reached the next tick after spawning, or harvest when ready
+                            if tickCount % 24 == 1 {
+                                let freshMetadata = await task.value
+                                pendingMetadataTask = nil
+                                if !freshMetadata.isEmpty {
+                                    cachedNodes = Self.mergeMetadataPreservingHistory(existing: cachedNodes, incoming: freshMetadata)
+                                }
                             }
                         }
 
@@ -623,25 +796,29 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
     // MARK: - Ping Stats & Load Records Helpers
 
     private func fetchPublicPingTaskDefinitionsWithClients(secrets: PanelSecrets?) async -> [PingTaskDefinition] {
+        if let cached = cachedPingTaskDefinitionsIfFresh() {
+            return cached
+        }
         if let rpcRes = try? await callRPC2(method: "public:getPublicPingTasks", params: [:], secrets: secrets) {
             let parsed = Self.parsePingTaskDefinitions(from: rpcRes)
-            if !parsed.isEmpty { return parsed }
+            storeCachedPingTaskDefinitions(parsed)
+            return parsed
         }
         if let url = try? makeURL("/api/task/ping"),
            let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
            let json = try? JSONSerialization.jsonObject(with: data) {
             let parsed = Self.parsePingTaskDefinitions(from: json)
-            if !parsed.isEmpty { return parsed }
-        }
-        if let url = try? makeURL("/api/ping"),
-           let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
-           let json = try? JSONSerialization.jsonObject(with: data) {
-            let parsed = Self.parsePingTaskDefinitions(from: json)
-            if !parsed.isEmpty { return parsed }
+            if !parsed.isEmpty {
+                storeCachedPingTaskDefinitions(parsed)
+                return parsed
+            }
         }
         if let adminRes = try? await callRPC2(method: "admin:getAllPingTasks", params: [:], secrets: secrets) {
             let parsed = Self.parsePingTaskDefinitions(from: adminRes)
-            if !parsed.isEmpty { return parsed }
+            if !parsed.isEmpty {
+                storeCachedPingTaskDefinitions(parsed)
+                return parsed
+            }
         }
         return []
     }
@@ -702,36 +879,94 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         return []
     }
 
-    private func fetchPingRecordsBundle(uuid: String, hours: Int, secrets: PanelSecrets?) async -> (tasks: [PingTaskSummary], recordsByTask: [Int: [PingPoint]]) {
-        var parsedTasks: [PingTaskSummary] = []
-        var grouped: [Int: [PingPoint]] = [:]
-
-        // 1. Combined /api/records/ping?uuid=...&hours=...
-        if let url = try? makeURL("/api/records/ping", query: [
+    private func fetchHistoricalLoadRecords(uuid: String, hours: Int, secrets: PanelSecrets?) async -> [[String: Any]] {
+        // 1. Primary REST endpoint (works on BOTH Komari v0.x and v1.x; v1.x auto-rollups to <=500 points)
+        if let url = try? makeURL("/api/records/load", query: [
             URLQueryItem(name: "uuid", value: uuid),
             URLQueryItem(name: "hours", value: String(hours))
         ]),
            let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let dataDict = (root["data"] as? [String: Any]) ?? root
-            if let tasksArr = dataDict["tasks"] as? [[String: Any]] {
-                parsedTasks = Self.parsePingTasks(from: tasksArr)
+            let dataDict = root["data"] as? [String: Any]
+            if let arr = (dataDict?["records"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]) ?? (root["data"] as? [[String: Any]]), !arr.isEmpty {
+                return arr
             }
-            if let records = (dataDict["records"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]) {
-                grouped = Self.groupPingRecords(records)
+        }
+        // 2. Fallback RPC2 public:getRecordsByUUID
+        if let loadRes = try? await callRPC2(method: "public:getRecordsByUUID", params: ["uuid": uuid, "hours": hours], secrets: secrets) as? [String: Any],
+           let arr = (loadRes["records"] as? [[String: Any]]) ?? (loadRes["data"] as? [[String: Any]]), !arr.isEmpty {
+            return arr
+        }
+        // 3. Fallback v1.x RPC2 public:queryMetrics (skipped if cached -32601)
+        if supportsQueryMetrics,
+           let res = try? await callRPC2(
+               method: "public:queryMetrics",
+               params: [
+                   "metric_keys": [
+                       "cpu.usage",
+                       "memory.used",
+                       "swap.used",
+                       "load.average",
+                       "net.in.rate",
+                       "net.out.rate",
+                       "connections.tcp",
+                       "connections.udp",
+                       "process.count"
+                   ],
+                   "entity_id": uuid,
+                   "hours": hours,
+                   "max_points": 200,
+                   "aggregation": "avg",
+                   "fill_empty": true
+               ],
+               secrets: secrets
+           ) {
+            let parsed = Self.parseLoadQueryMetrics(res)
+            if !parsed.isEmpty { return parsed }
+        }
+        return []
+    }
+
+    private func fetchPingRecordsBundle(
+        uuid: String,
+        hours: Int,
+        preferQueryMetrics: Bool = false,
+        secrets: PanelSecrets?
+    ) async -> (tasks: [PingTaskSummary], recordsByTask: [Int: [PingPoint]]) {
+        var parsedTasks: [PingTaskSummary] = []
+        var grouped: [Int: [PingPoint]] = [:]
+
+        // 0. For historical ranges (6h/12h/1d/30d), try v1.x server-downsampled RPC2 public:queryMetrics first
+        // if not cached as unsupported (-32601), avoiding tens of thousands of raw rows on 30d.
+        if preferQueryMetrics && supportsQueryMetrics,
+           let res = try? await callRPC2(
+               method: "public:queryMetrics",
+               params: [
+                   "metric_keys": ["ping.latency_ms"],
+                   "entity_id": uuid,
+                   "hours": hours,
+                   "max_points": 200,
+                   "aggregation": "avg",
+                   "fill_empty": true
+               ],
+               secrets: secrets
+           ) {
+            let queried = Self.parsePingQueryMetrics(res)
+            if !queried.isEmpty {
+                grouped = queried
             }
         }
 
-        // 1b. REST fallback /api/ping?uuid=...&hours=...
+        // 1. Combined REST /api/records/ping?uuid=...&hours=... (v0.x & v1.x)
         if grouped.isEmpty,
-           let url = try? makeURL("/api/ping", query: [
+           let url = try? makeURL("/api/records/ping", query: [
                URLQueryItem(name: "uuid", value: uuid),
                URLQueryItem(name: "hours", value: String(hours))
            ]),
            let (data, _) = try? await http.request(url: url, secrets: secrets, extraCookies: extraCookies),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let dataDict = (root["data"] as? [String: Any]) ?? root
-            if parsedTasks.isEmpty, let tasksArr = dataDict["tasks"] as? [[String: Any]] {
+            if let tasksArr = dataDict["tasks"] as? [[String: Any]] {
                 parsedTasks = Self.parsePingTasks(from: tasksArr)
             }
             if let records = (dataDict["records"] as? [[String: Any]]) ?? (root["records"] as? [[String: Any]]) {
@@ -750,15 +985,17 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             }
         }
 
-        // 3. RPC2 metricstore fallback public:queryMetrics (Komari v1.x+ metricstore)
-        if grouped.isEmpty,
+        // 3. RPC2 metricstore fallback public:queryMetrics (if not tried above and still supported)
+        if grouped.isEmpty && !preferQueryMetrics && supportsQueryMetrics,
            let res = try? await callRPC2(
                method: "public:queryMetrics",
                params: [
-                   "metric_keys": ["ping"],
+                   "metric_keys": ["ping.latency_ms"],
                    "entity_id": uuid,
                    "hours": hours,
-                   "max_points": 120
+                   "max_points": 200,
+                   "aggregation": "avg",
+                   "fill_empty": true
                ],
                secrets: secrets
            ) {
@@ -807,43 +1044,80 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         var next = nodes
         let latestStatusMap = (try? await callRPC2(method: "common:getNodesLatestStatus", params: [:], secrets: secrets)) as? [String: [String: Any]] ?? [:]
 
-        await withTaskGroup(of: (Int, [PingTaskSummary]?).self) { group in
-            for idx in next.indices where next[idx].isOnline {
-                let uuid = next[idx].remoteID
-                let existingTasks = next[idx].pingTasks
-                let statusPing = (latestStatusMap[uuid]?["ping"] as? [String: Any]).map {
-                    Self.parseLatestStatusPing($0, tasks: existingTasks)
-                } ?? []
-                group.addTask {
-                    if let stats = try? await self.fetchPingMetricStats(uuid: uuid, tasks: existingTasks, hours: 1, secrets: secrets), !stats.isEmpty {
-                        return (idx, stats)
-                    }
-                    return (idx, statusPing.isEmpty ? nil : statusPing)
-                }
-            }
-            for await (idx, stats) in group {
-                if let stats, !stats.isEmpty {
+        var missingPingIndices: [Int] = []
+        for idx in next.indices where next[idx].isOnline {
+            let uuid = next[idx].remoteID
+            let existingTasks = next[idx].pingTasks
+            if let pingMap = latestStatusMap[uuid]?["ping"] as? [String: Any], !pingMap.isEmpty {
+                let statusPing = Self.parseLatestStatusPing(pingMap, tasks: existingTasks)
+                if !statusPing.isEmpty {
                     next[idx].pingTasks = Self.mergePingSummaries(
-                        nodeUUID: next[idx].remoteID,
-                        existing: next[idx].pingTasks,
+                        nodeUUID: uuid,
+                        existing: existingTasks,
                         taskDefs: [],
-                        stats: stats,
+                        stats: statusPing,
                         bundleTasks: [],
                         recordsByTask: [:]
                     )
+                    if let first = next[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
+                        next[idx].metrics.latencyMs = first.latestMs
+                    }
+                    continue
                 }
-                if let first = next[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
-                    next[idx].metrics.latencyMs = first.latestMs
+            }
+            missingPingIndices.append(idx)
+        }
+
+        // Only probe public:getPingMetricStats for nodes lacking statusPing AND when supported (not -32601)
+        if !missingPingIndices.isEmpty && supportsPingMetricStats {
+            await withTaskGroup(of: (Int, [PingTaskSummary]?).self) { group in
+                for idx in missingPingIndices {
+                    let uuid = next[idx].remoteID
+                    let existingTasks = next[idx].pingTasks
+                    group.addTask {
+                        let stats = await self.fetchPingMetricStatsIfSupported(uuid: uuid, tasks: existingTasks, hours: 1, secrets: secrets)
+                        return (idx, stats.isEmpty ? nil : stats)
+                    }
+                }
+                for await (idx, stats) in group {
+                    if let stats, !stats.isEmpty {
+                        next[idx].pingTasks = Self.mergePingSummaries(
+                            nodeUUID: next[idx].remoteID,
+                            existing: next[idx].pingTasks,
+                            taskDefs: [],
+                            stats: stats,
+                            bundleTasks: [],
+                            recordsByTask: [:]
+                        )
+                    }
+                    if let first = next[idx].pingTasks.first(where: { $0.latestMs >= 0 }) {
+                        next[idx].metrics.latencyMs = first.latestMs
+                    }
                 }
             }
         }
         return next
     }
 
+    private func fetchPingMetricStatsIfSupported(
+        uuid: String,
+        tasks: [PingTaskSummary],
+        hours: Int = 1,
+        secrets: PanelSecrets?
+    ) async -> [PingTaskSummary] {
+        guard supportsPingMetricStats else { return [] }
+        return (try? await fetchPingMetricStats(uuid: uuid, tasks: tasks, hours: hours, secrets: secrets)) ?? []
+    }
+
     private func fetchPingMetricStats(uuid: String, tasks: [PingTaskSummary], hours: Int = 1, secrets: PanelSecrets?) async throws -> [PingTaskSummary] {
         let res = try await callRPC2(
             method: "public:getPingMetricStats",
-            params: ["uuid": uuid, "hours": hours],
+            params: [
+                "entity_id": uuid,
+                "uuid": uuid,
+                "hours": hours,
+                "max_points": 200
+            ],
             secrets: secrets
         )
         guard let root = res as? [String: Any],
@@ -1134,10 +1408,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         }
 
         if let exp = billing.expiredAt {
-            let fmt = ISO8601DateFormatter()
-            fmt.formatOptions = [.withInternetDateTime]
-            fmt.timeZone = TimeZone(secondsFromGMT: 0)
-            payload["expired_at"] = fmt.string(from: exp)
+            payload["expired_at"] = formatISO8601(exp)
         } else {
             payload["expired_at"] = NSNull()
         }
@@ -1840,13 +2111,403 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         }
     }
 
+    public static let historicalDownsampleThreshold = 240
+    public static let historicalTargetBuckets = 200
+
+    static func parseLoadQueryMetrics(_ any: Any?) -> [[String: Any]] {
+        let seriesList: [[String: Any]]
+        if let arr = any as? [[String: Any]] {
+            seriesList = arr
+        } else if let dict = any as? [String: Any] {
+            seriesList = (dict["series"] as? [[String: Any]]) ?? (dict["data"] as? [[String: Any]]) ?? []
+        } else {
+            seriesList = []
+        }
+        guard !seriesList.isEmpty else { return [] }
+
+        var recordsByTime: [String: [String: Any]] = [:]
+        for series in seriesList {
+            guard let metricKey = series["metric_key"] as? String,
+                  let points = series["points"] as? [[String: Any]] else {
+                continue
+            }
+            for pt in points {
+                let timeStr = (pt["time"] as? String) ?? (pt["created_at"] as? String) ?? ""
+                guard !timeStr.isEmpty, let num = pt["value"] as? NSNumber else { continue }
+                var rec = recordsByTime[timeStr] ?? ["time": timeStr]
+                switch metricKey {
+                case "cpu.usage": rec["cpu"] = num
+                case "memory.used": rec["ram"] = num
+                case "swap.used": rec["swap"] = num
+                case "load.average": rec["load"] = num
+                case "net.in.rate": rec["net_in"] = num
+                case "net.out.rate": rec["net_out"] = num
+                case "connections.tcp": rec["connections"] = num
+                case "connections.udp": rec["connections_udp"] = num
+                case "process.count": rec["process"] = num
+                default: break
+                }
+                recordsByTime[timeStr] = rec
+            }
+        }
+        return recordsByTime.values.sorted { lhs, rhs in
+            let lDate = parseReportTimestamp(from: lhs) ?? .distantPast
+            let rDate = parseReportTimestamp(from: rhs) ?? .distantPast
+            return lDate < rDate
+        }
+    }
+
+    static func extractLoadHistories(
+        from records: [[String: Any]],
+        ramTotalBytes: Int64,
+        swapTotalBytes: Int64,
+        rangeHours: Int
+    ) -> (cpu: [MetricSample], ram: [MetricSample], net: [MetricSample], conn: [MetricSample], load: [MetricSample]) {
+        guard !records.isEmpty else { return ([], [], [], [], []) }
+
+        var cpuSamples: [MetricSample] = []
+        var ramSamples: [MetricSample] = []
+        var netSamples: [MetricSample] = []
+        var connSamples: [MetricSample] = []
+        var loadSamples: [MetricSample] = []
+        cpuSamples.reserveCapacity(records.count)
+        ramSamples.reserveCapacity(records.count)
+        netSamples.reserveCapacity(records.count)
+        connSamples.reserveCapacity(records.count)
+        loadSamples.reserveCapacity(records.count)
+
+        for r in records {
+            guard let ts = Self.parseReportTimestamp(from: r) else { continue }
+
+            let cpu: Double
+            if let cpuDict = r["cpu"] as? [String: Any] {
+                cpu = (cpuDict["usage"] as? NSNumber)?.doubleValue ?? 0
+            } else {
+                cpu = (r["cpu"] as? NSNumber)?.doubleValue ?? 0
+            }
+
+            let ramUsed: Double
+            let ramTot: Double
+            if let ramDict = r["ram"] as? [String: Any] {
+                ramUsed = (ramDict["used"] as? NSNumber)?.doubleValue ?? 0
+                ramTot = max(1, (ramDict["total"] as? NSNumber)?.doubleValue ?? Double(ramTotalBytes))
+            } else {
+                ramUsed = (r["ram"] as? NSNumber)?.doubleValue ?? 0
+                ramTot = max(1, (r["ram_total"] as? NSNumber)?.doubleValue ?? Double(ramTotalBytes))
+            }
+
+            let swapUsed: Double
+            let swapTot: Double
+            if let swapDict = r["swap"] as? [String: Any] {
+                swapUsed = (swapDict["used"] as? NSNumber)?.doubleValue ?? 0
+                swapTot = max(1, (swapDict["total"] as? NSNumber)?.doubleValue ?? Double(swapTotalBytes))
+            } else {
+                swapUsed = (r["swap"] as? NSNumber)?.doubleValue ?? 0
+                swapTot = max(1, (r["swap_total"] as? NSNumber)?.doubleValue ?? Double(swapTotalBytes))
+            }
+
+            let netIn: Double
+            let netOut: Double
+            if let netDict = r["network"] as? [String: Any] {
+                netIn = (netDict["down"] as? NSNumber)?.doubleValue ?? 0
+                netOut = (netDict["up"] as? NSNumber)?.doubleValue ?? 0
+            } else {
+                netIn = (r["net_in"] as? NSNumber)?.doubleValue ?? 0
+                netOut = (r["net_out"] as? NSNumber)?.doubleValue ?? 0
+            }
+
+            let tcp: Double
+            let udp: Double
+            if let connDict = r["connections"] as? [String: Any] {
+                tcp = (connDict["tcp"] as? NSNumber)?.doubleValue ?? 0
+                udp = (connDict["udp"] as? NSNumber)?.doubleValue ?? 0
+            } else {
+                tcp = (r["connections"] as? NSNumber)?.doubleValue ?? 0
+                udp = (r["connections_udp"] as? NSNumber)?.doubleValue ?? 0
+            }
+
+            let proc = (r["process"] as? NSNumber)?.doubleValue ?? 0
+
+            let load1: Double
+            let load5: Double?
+            let load15: Double?
+            if let loadDict = r["load"] as? [String: Any] {
+                load1 = (loadDict["load1"] as? NSNumber)?.doubleValue ?? 0
+                load5 = (loadDict["load5"] as? NSNumber)?.doubleValue
+                load15 = (loadDict["load15"] as? NSNumber)?.doubleValue
+            } else {
+                load1 = (r["load"] as? NSNumber)?.doubleValue ?? 0
+                load5 = (r["load5"] as? NSNumber)?.doubleValue
+                load15 = (r["load15"] as? NSNumber)?.doubleValue
+            }
+
+            let hasSwapTotal = swapTotalBytes > 0 || (((r["swap_total"] as? NSNumber)?.doubleValue ?? 0) > 0)
+            let swapPct = hasSwapTotal ? min(100, max(0, swapUsed / swapTot * 100.0)) : 0
+            cpuSamples.append(MetricSample(timestamp: ts, value: cpu))
+            ramSamples.append(MetricSample(timestamp: ts, value: min(100, max(0, ramUsed / ramTot * 100.0)), secondaryValue: swapPct))
+            netSamples.append(MetricSample(timestamp: ts, value: netIn, secondaryValue: netOut))
+            connSamples.append(MetricSample(timestamp: ts, value: tcp, secondaryValue: udp, tertiaryValue: proc))
+            loadSamples.append(MetricSample(timestamp: ts, value: load1, secondaryValue: load5, tertiaryValue: load15))
+        }
+
+        return (
+            cpu: downsampleMetricSamples(cpuSamples, rangeHours: rangeHours),
+            ram: downsampleMetricSamples(ramSamples, rangeHours: rangeHours),
+            net: downsampleMetricSamples(netSamples, rangeHours: rangeHours),
+            conn: downsampleMetricSamples(connSamples, rangeHours: rangeHours),
+            load: downsampleMetricSamples(loadSamples, rangeHours: rangeHours)
+        )
+    }
+
+    /// Deterministic fixed wall-clock bucket downsampling (`floor(ts / bucketSec) * bucketSec`).
+    static func downsampleMetricSamples(
+        _ samples: [MetricSample],
+        rangeHours: Int,
+        maxPoints: Int = historicalDownsampleThreshold,
+        targetBuckets: Int = historicalTargetBuckets
+    ) -> [MetricSample] {
+        let sorted = samples.sorted { $0.timestamp < $1.timestamp }
+        guard sorted.count > maxPoints, targetBuckets > 0 else { return sorted }
+
+        let spanSeconds: TimeInterval
+        if let first = sorted.first?.timestamp, let last = sorted.last?.timestamp, last > first {
+            spanSeconds = max(last.timeIntervalSince(first), Double(max(1, rangeHours)) * 3600.0 * 0.25)
+        } else {
+            spanSeconds = Double(max(1, rangeHours)) * 3600.0
+        }
+        let bucketSec = max(1.0, ceil(spanSeconds / Double(targetBuckets)))
+
+        struct Accumulator {
+            var count: Int = 0
+            var sumPrimary: Double = 0
+            var countSecondary: Int = 0
+            var sumSecondary: Double = 0
+            var countTertiary: Int = 0
+            var sumTertiary: Double = 0
+        }
+
+        var buckets: [TimeInterval: Accumulator] = [:]
+        buckets.reserveCapacity(targetBuckets + 2)
+
+        for sample in sorted {
+            let key = floor(sample.timestamp.timeIntervalSince1970 / bucketSec) * bucketSec
+            var acc = buckets[key] ?? Accumulator()
+            acc.count += 1
+            acc.sumPrimary += sample.value
+            if let sec = sample.secondaryValue {
+                acc.countSecondary += 1
+                acc.sumSecondary += sec
+            }
+            if let tert = sample.tertiaryValue {
+                acc.countTertiary += 1
+                acc.sumTertiary += tert
+            }
+            buckets[key] = acc
+        }
+
+        return buckets.keys.sorted().compactMap { key -> MetricSample? in
+            guard let acc = buckets[key], acc.count > 0 else { return nil }
+            return MetricSample(
+                timestamp: Date(timeIntervalSince1970: key),
+                value: acc.sumPrimary / Double(acc.count),
+                secondaryValue: acc.countSecondary > 0 ? acc.sumSecondary / Double(acc.countSecondary) : nil,
+                tertiaryValue: acc.countTertiary > 0 ? acc.sumTertiary / Double(acc.countTertiary) : nil
+            )
+        }
+    }
+
+    /// Deterministic fixed wall-clock bucket downsampling for ping points (`floor(ts / bucketSec) * bucketSec`).
+    /// Averages valid latencies (`>= 0`) per bucket; emits `-1` when all points in the bucket are packet loss.
+    static func downsamplePingPoints(
+        _ points: [PingPoint],
+        rangeHours: Int,
+        maxPoints: Int = historicalDownsampleThreshold,
+        targetBuckets: Int = historicalTargetBuckets
+    ) -> [PingPoint] {
+        let sorted = points.sorted { $0.time < $1.time }
+        guard sorted.count > maxPoints, targetBuckets > 0 else { return sorted }
+
+        let spanSeconds: TimeInterval
+        if let first = sorted.first?.time, let last = sorted.last?.time, last > first {
+            spanSeconds = max(last.timeIntervalSince(first), Double(max(1, rangeHours)) * 3600.0 * 0.25)
+        } else {
+            spanSeconds = Double(max(1, rangeHours)) * 3600.0
+        }
+        let bucketSec = max(1.0, ceil(spanSeconds / Double(targetBuckets)))
+
+        struct PingAcc {
+            var validSum: Int = 0
+            var validCount: Int = 0
+            var totalCount: Int = 0
+        }
+
+        var buckets: [TimeInterval: PingAcc] = [:]
+        buckets.reserveCapacity(targetBuckets + 2)
+
+        for pt in sorted {
+            let key = floor(pt.time.timeIntervalSince1970 / bucketSec) * bucketSec
+            var acc = buckets[key] ?? PingAcc()
+            acc.totalCount += 1
+            if pt.latencyMs >= 0 {
+                acc.validSum += pt.latencyMs
+                acc.validCount += 1
+            }
+            buckets[key] = acc
+        }
+
+        return buckets.keys.sorted().compactMap { key -> PingPoint? in
+            guard let acc = buckets[key], acc.totalCount > 0 else { return nil }
+            let latency = acc.validCount > 0 ? Int(round(Double(acc.validSum) / Double(acc.validCount))) : -1
+            return PingPoint(time: Date(timeIntervalSince1970: key), latencyMs: latency)
+        }
+    }
+
+    static func buildHistoricalPingSummaries(
+        taskDefs: [PingTaskSummary],
+        metadataHints: [PingTaskSummary] = [],
+        stats: [PingTaskSummary],
+        bundleTasks: [PingTaskSummary],
+        rawRecordsByTask: [Int: [PingPoint]],
+        rangeHours: Int
+    ) -> [PingTaskSummary] {
+        var byID: [Int: PingTaskSummary] = [:]
+
+        func mergeMetadata(into item: inout PingTaskSummary, from meta: PingTaskSummary) {
+            if !meta.name.isEmpty && (!meta.name.hasPrefix("Ping #") || item.name.isEmpty || item.name.hasPrefix("Ping #")) {
+                item.name = meta.name
+            }
+            if !meta.type.isEmpty { item.type = meta.type }
+            if !meta.target.isEmpty { item.target = meta.target }
+            if meta.intervalSeconds > 0 { item.intervalSeconds = meta.intervalSeconds }
+        }
+
+        for meta in metadataHints where meta.id > 0 {
+            byID[meta.id] = PingTaskSummary(
+                id: meta.id,
+                name: meta.name,
+                type: meta.type,
+                target: meta.target,
+                intervalSeconds: meta.intervalSeconds,
+                latestMs: -1,
+                avgMs: 0,
+                minMs: 0,
+                maxMs: 0,
+                lossPercent: 0
+            )
+        }
+        for def in taskDefs where def.id > 0 {
+            if var existing = byID[def.id] {
+                mergeMetadata(into: &existing, from: def)
+                byID[def.id] = existing
+            } else {
+                byID[def.id] = PingTaskSummary(
+                    id: def.id,
+                    name: def.name,
+                    type: def.type,
+                    target: def.target,
+                    intervalSeconds: def.intervalSeconds,
+                    latestMs: -1,
+                    avgMs: 0,
+                    minMs: 0,
+                    maxMs: 0,
+                    lossPercent: 0
+                )
+            }
+        }
+        for bt in bundleTasks where bt.id > 0 {
+            if var existing = byID[bt.id] {
+                mergeMetadata(into: &existing, from: bt)
+                if bt.latestMs >= 0 { existing.latestMs = bt.latestMs }
+                if bt.avgMs > 0 {
+                    existing.avgMs = bt.avgMs
+                    existing.minMs = bt.minMs
+                    existing.maxMs = bt.maxMs
+                }
+                if bt.lossPercent > 0 { existing.lossPercent = bt.lossPercent }
+                byID[bt.id] = existing
+            } else {
+                byID[bt.id] = bt
+            }
+        }
+        for st in stats where st.id > 0 {
+            if var existing = byID[st.id] {
+                mergeMetadata(into: &existing, from: st)
+                existing.latestMs = st.latestMs
+                existing.avgMs = st.avgMs
+                existing.minMs = st.minMs
+                existing.maxMs = st.maxMs
+                existing.p50Ms = st.p50Ms
+                existing.p99Ms = st.p99Ms
+                existing.lossPercent = st.lossPercent
+                byID[st.id] = existing
+            } else {
+                byID[st.id] = st
+            }
+        }
+
+        let statsTaskIDs = Set(stats.map(\.id))
+        for (tid, rawPoints) in rawRecordsByTask where !rawPoints.isEmpty {
+            var item = byID[tid] ?? PingTaskSummary(
+                id: tid,
+                name: "Ping #\(tid)",
+                type: "icmp",
+                target: "",
+                intervalSeconds: 60,
+                latestMs: -1,
+                avgMs: 0,
+                minMs: 0,
+                maxMs: 0,
+                lossPercent: 0
+            )
+            // Compute accurate range-scoped stats from raw points before downsampling when server stats aren't present
+            if !statsTaskIDs.contains(tid) {
+                let valid = rawPoints.map(\.latencyMs).filter { $0 >= 0 }
+                let sortedValid = valid.sorted()
+                if let lastValid = valid.last {
+                    item.latestMs = lastValid
+                }
+                if !sortedValid.isEmpty {
+                    item.avgMs = valid.reduce(0, +) / valid.count
+                    item.minMs = sortedValid.first ?? 0
+                    item.maxMs = sortedValid.last ?? 0
+                    item.p50Ms = sortedValid[sortedValid.count / 2]
+                    item.p99Ms = sortedValid[min(sortedValid.count - 1, Int(Double(sortedValid.count) * 0.99))]
+                }
+                let lossCount = rawPoints.filter { $0.latencyMs < 0 }.count
+                item.lossPercent = Double(lossCount) / Double(rawPoints.count) * 100.0
+            }
+            item.history = downsamplePingPoints(rawPoints, rangeHours: rangeHours)
+            byID[tid] = item
+        }
+
+        return byID.values
+            .filter { !$0.history.isEmpty || $0.latestMs >= 0 || $0.avgMs > 0 }
+            .sorted { lhs, rhs in
+                if (lhs.latestMs >= 0) != (rhs.latestMs >= 0) {
+                    return lhs.latestMs >= 0
+                }
+                return lhs.id < rhs.id
+            }
+    }
+
     static func parseISO8601(_ str: String) -> Date? {
         guard !str.isEmpty else { return nil }
-        let fmt1 = ISO8601DateFormatter()
-        fmt1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fmt1.date(from: str) { return d }
-        let fmt2 = ISO8601DateFormatter()
-        return fmt2.date(from: str)
+        let hasFractional = str.contains(".")
+        isoFormatterLock.lock()
+        defer { isoFormatterLock.unlock() }
+        if hasFractional {
+            if let d = isoFormatterWithFractional.date(from: str) { return d }
+            return isoFormatterBasic.date(from: str)
+        } else {
+            if let d = isoFormatterBasic.date(from: str) { return d }
+            return isoFormatterWithFractional.date(from: str)
+        }
+    }
+
+    static func formatISO8601(_ date: Date) -> String {
+        isoFormatterLock.lock()
+        defer { isoFormatterLock.unlock() }
+        return isoFormatterBasic.string(from: date)
     }
 
     private func extractCookieValue(named name: String, from header: String) -> String? {

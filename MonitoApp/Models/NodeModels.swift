@@ -187,6 +187,93 @@ public struct PingTaskSummary: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+public enum MetricTimeRange: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
+    case realtime
+    case hours6
+    case hours12
+    case day1
+    case day30
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .realtime: return "实时"
+        case .hours6: return "6h"
+        case .hours12: return "12h"
+        case .day1: return "1d"
+        case .day30: return "30d"
+        }
+    }
+
+    /// Number of historical hours for load queries (`nil` for `.realtime`).
+    public var hours: Int? {
+        switch self {
+        case .realtime: return nil
+        case .hours6: return 6
+        case .hours12: return 12
+        case .day1: return 24
+        case .day30: return 720
+        }
+    }
+
+    /// Number of hours for ping/latency queries (`1` for `.realtime`, matching `hours` otherwise).
+    public var pingQueryHours: Int {
+        hours ?? 1
+    }
+
+    /// Per-range cache TTL in seconds.
+    public var cacheTTL: TimeInterval {
+        switch self {
+        case .realtime: return 0
+        case .hours6: return 60
+        case .hours12: return 120
+        case .day1: return 180
+        case .day30: return 600
+        }
+    }
+}
+
+public struct NodeHistorySnapshot: Hashable, Codable, Sendable {
+    public var range: MetricTimeRange
+    public var fetchedAt: Date
+    public var cpuHistory: [MetricSample]
+    public var ramHistory: [MetricSample]
+    public var netHistory: [MetricSample]
+    public var connHistory: [MetricSample]
+    public var loadHistory: [MetricSample]
+    public var pingTasks: [PingTaskSummary]
+
+    public init(
+        range: MetricTimeRange,
+        fetchedAt: Date = Date(),
+        cpuHistory: [MetricSample] = [],
+        ramHistory: [MetricSample] = [],
+        netHistory: [MetricSample] = [],
+        connHistory: [MetricSample] = [],
+        loadHistory: [MetricSample] = [],
+        pingTasks: [PingTaskSummary] = []
+    ) {
+        self.range = range
+        self.fetchedAt = fetchedAt
+        self.cpuHistory = cpuHistory
+        self.ramHistory = ramHistory
+        self.netHistory = netHistory
+        self.connHistory = connHistory
+        self.loadHistory = loadHistory
+        self.pingTasks = pingTasks
+    }
+
+    public var isEmpty: Bool {
+        cpuHistory.isEmpty
+            && ramHistory.isEmpty
+            && netHistory.isEmpty
+            && connHistory.isEmpty
+            && loadHistory.isEmpty
+            && pingTasks.isEmpty
+    }
+}
+
 public enum TrafficLimitType: String, Codable, CaseIterable, Identifiable, Sendable {
     case max
     case sum
