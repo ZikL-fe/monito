@@ -299,7 +299,7 @@ struct SettingsView: View {
                         title: "文件视图",
                         valueText: appState.appearance.fileViewMode.title
                     ) {
-                        ForEach(FileViewMode.allCases) { mode in
+                        ForEach(FileViewMode.allCases, id: \.self) { mode in
                             Button {
                                 appState.appearance.fileViewMode = mode
                             } label: {
@@ -591,6 +591,15 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+private extension FileViewMode {
+    var title: String {
+        switch self {
+        case .list: return "列表视图"
+        case .grid: return "网格视图"
+        }
     }
 }
 

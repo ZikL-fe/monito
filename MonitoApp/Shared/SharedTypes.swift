@@ -124,20 +124,6 @@ public enum FlagStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public enum FileViewMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case list
-    case grid
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .list: return "列表视图"
-        case .grid: return "网格视图"
-        }
-    }
-}
-
 public enum PingDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case swipe
     case list

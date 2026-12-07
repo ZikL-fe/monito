@@ -2,6 +2,47 @@ import XCTest
 @testable import Monito
 
 final class MonitoTests: XCTestCase {
+    static func makeNode(
+        panelID: UUID,
+        name: String,
+        metrics: NodeMetrics = .empty,
+        cpuHistory: [MetricSample] = [],
+        pingTasks: [PingTaskSummary] = []
+    ) -> ServerNode {
+        ServerNode(
+            id: "node-1",
+            panelId: panelID,
+            panelType: .komari,
+            panelName: "Test",
+            remoteID: "node-1",
+            name: name,
+            region: "JP",
+            group: "",
+            tags: [],
+            weight: 0,
+            isOnline: true,
+            isHidden: false,
+            cpuName: "",
+            cpuCores: 1,
+            arch: "x86_64",
+            os: "Linux",
+            kernelVersion: "",
+            virtualization: "",
+            ipv4: "",
+            ipv6: "",
+            version: "",
+            osKind: .linux,
+            metrics: metrics,
+            billing: BillingAndPlanConfig(),
+            cpuHistory: cpuHistory,
+            ramHistory: [],
+            netHistory: [],
+            connHistory: [],
+            pingTasks: pingTasks,
+            capabilities: .full
+        )
+    }
+
     func testFormattersAndFlags() {
         XCTAssertEqual(Formatters.bytes(512), "512 B")
         XCTAssertEqual(Formatters.bytes(1024 * 1024 * 2), "2.0 MB")
@@ -307,7 +348,14 @@ final class MonitoTests: XCTestCase {
         let otherPanelID = UUID()
         let jarA = PanelCookieJarRegistry.shared.cookieStorage(for: panelID)
         let jarB = PanelCookieJarRegistry.shared.cookieStorage(for: otherPanelID)
-        XCTAssertFalse(jarA === jarB)
+        let probeCookie = HTTPCookie(properties: [
+            .domain: "panel.example.com", .path: "/", .name: "session_token", .value: "A", .secure: "TRUE"
+        ])!
+        jarA.setCookie(probeCookie)
+        XCTAssertEqual(jarA.cookies?.count, 1)
+        XCTAssertTrue((jarB.cookies ?? []).isEmpty)
+        PanelCookieJarRegistry.shared.reset(for: panelID)
+        PanelCookieJarRegistry.shared.reset(for: otherPanelID)
     }
 
     @MainActor
@@ -354,22 +402,19 @@ final class MonitoTests: XCTestCase {
         let panelID = UUID()
         let historyPoint = MetricSample(timestamp: Date().addingTimeInterval(-30), value: 18.0)
         let pingHistory = [PingPoint(time: Date().addingTimeInterval(-60), latencyMs: 28)]
-        let existingNode = ServerNode(
-            id: "node-1",
-            panelId: panelID,
-            remoteID: "node-1",
+        var existingMetrics = NodeMetrics.empty
+        existingMetrics.cpuPercent = 18
+        existingMetrics.latencyMs = 28
+        let existingNode = MonitoTests.makeNode(
+            panelID: panelID,
             name: "Tokyo",
-            metrics: NodeMetrics(cpuPercent: 18, latencyMs: 28),
+            metrics: existingMetrics,
             cpuHistory: [historyPoint],
             pingTasks: [PingTaskSummary(id: 10, name: "全局节点", type: "icmp", target: "1.1.1.1", intervalSeconds: 60, latestMs: 28, avgMs: 28, minMs: 28, maxMs: 28, lossPercent: 0, history: pingHistory)]
         )
-        let incomingMetadata = ServerNode(
-            id: "node-1",
-            panelId: panelID,
-            remoteID: "node-1",
-            name: "Tokyo-Renamed",
-            metrics: NodeMetrics(cpuPercent: 22, latencyMs: nil)
-        )
+        var incomingMetrics = NodeMetrics.empty
+        incomingMetrics.cpuPercent = 22
+        let incomingMetadata = MonitoTests.makeNode(panelID: panelID, name: "Tokyo-Renamed", metrics: incomingMetrics)
         let mergedNodes = KomariAdapter.mergeMetadataPreservingHistory(existing: [existingNode], incoming: [incomingMetadata])
         XCTAssertEqual(mergedNodes.count, 1)
         XCTAssertEqual(mergedNodes[0].name, "Tokyo-Renamed")
@@ -495,6 +540,6 @@ private final class MockRecoveryAdapter: PanelAdapter, @unchecked Sendable {
         if current == 2 && secrets?.sessionCookie != "refreshed_cookie" {
             throw PanelAdapterError.authenticationRequired("missing refreshed cookie")
         }
-        return [ServerNode(id: "r1", panelId: panel.id, remoteID: "r1", name: "Recovered-Node")]
+        return [MonitoTests.makeNode(panelID: panel.id, name: "Recovered-Node")]
     }
 }
