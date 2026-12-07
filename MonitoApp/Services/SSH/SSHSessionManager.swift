@@ -196,11 +196,15 @@ public actor SSHConnectionHelper {
         }
         HostKeyTrustCoordinator.shared.registerTrustedFingerprint(meta.trustedFingerprintSHA256, for: panel.id)
 
-        let auth = try SSHKeyParser.makeAuthMethod(
-            username: meta.username.isEmpty ? "root" : meta.username,
-            password: secrets?.password,
-            privateKeyPEM: meta.usePrivateKey ? secrets?.privateKeyPEM : (secrets?.privateKeyPEM?.isEmpty == false ? secrets?.privateKeyPEM : nil),
-            passphrase: secrets?.privateKeyPassphrase
+        let username = meta.username.isEmpty ? "root" : meta.username
+        let password = secrets?.password
+        let privateKeyPEM = meta.usePrivateKey ? secrets?.privateKeyPEM : (secrets?.privateKeyPEM?.isEmpty == false ? secrets?.privateKeyPEM : nil)
+        let passphrase = secrets?.privateKeyPassphrase
+        _ = try SSHKeyParser.makeAuthMethod(
+            username: username,
+            password: password,
+            privateKeyPEM: privateKeyPEM,
+            passphrase: passphrase
         )
 
         let validator = SSHHostKeyValidator.custom(
@@ -209,7 +213,14 @@ public actor SSHConnectionHelper {
         var settings = SSHClientSettings(
             host: meta.host,
             port: meta.port,
-            authenticationMethod: { auth },
+            authenticationMethod: {
+                (try? SSHKeyParser.makeAuthMethod(
+                    username: username,
+                    password: password,
+                    privateKeyPEM: privateKeyPEM,
+                    passphrase: passphrase
+                )) ?? .passwordBased(username: username, password: "")
+            },
             hostKeyValidator: validator
         )
         settings.algorithms = .all

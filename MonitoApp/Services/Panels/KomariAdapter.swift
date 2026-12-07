@@ -483,8 +483,8 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         let os = (clientDict["os"] as? String) ?? "Linux"
         let tagsStr = (clientDict["tags"] as? String) ?? ""
         let tags = tagsStr.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let expiredAt = parseISO8601(clientDict["expired_at"] as? String ?? "")
-        let createdAt = parseISO8601(clientDict["created_at"] as? String ?? "")
+        let expiredAt = Self.parseISO8601(clientDict["expired_at"] as? String ?? "")
+        let createdAt = Self.parseISO8601(clientDict["created_at"] as? String ?? "")
 
         let memTotal = (statusDict["ram_total"] as? NSNumber)?.int64Value ?? (clientDict["mem_total"] as? NSNumber)?.int64Value ?? 0
         let swapTotal = (statusDict["swap_total"] as? NSNumber)?.int64Value ?? (clientDict["swap_total"] as? NSNumber)?.int64Value ?? 0
