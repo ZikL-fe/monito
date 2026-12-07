@@ -205,13 +205,145 @@ public extension View {
     }
 
     func monitoPillGlass() -> some View {
-        self
-            .background(.ultraThinMaterial, in: Capsule())
+        modifier(MonitoLiquidGlassCapsuleModifier(shadowRadius: 10, shadowY: 3))
+    }
+
+    func monitoLiquidGlassCapsule() -> some View {
+        modifier(MonitoLiquidGlassCapsuleModifier(shadowRadius: 18, shadowY: 8))
+    }
+}
+
+public struct MonitoLiquidGlassCapsuleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var shadowRadius: CGFloat = 18
+    var shadowY: CGFloat = 8
+
+    public func body(content: Content) -> some View {
+        content
+            .background {
+                ZStack {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: colorScheme == .dark
+                                    ? [Color.white.opacity(0.16), Color.white.opacity(0.03), Color.white.opacity(0.09)]
+                                    : [Color.white.opacity(0.45), Color.white.opacity(0.06), Color.white.opacity(0.22)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+            }
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: colorScheme == .dark
+                                ? [Color.white.opacity(0.42), Color.white.opacity(0.10), Color.white.opacity(0.24)]
+                                : [Color.white.opacity(0.92), Color.white.opacity(0.26), Color.white.opacity(0.65)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.0
+                    )
             )
-            .shadow(color: Color.black.opacity(0.07), radius: 8, x: 0, y: 3)
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.44 : 0.14), radius: shadowRadius, x: 0, y: shadowY)
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 4, x: 0, y: 2)
+    }
+}
+
+public struct MonitoFloatingTabItem<Tab: Hashable>: Identifiable {
+    public let id: Tab
+    public let title: String
+    public let systemImage: String
+    public let activeImage: String
+
+    public init(id: Tab, title: String, systemImage: String, activeImage: String? = nil) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+        self.activeImage = activeImage ?? systemImage
+    }
+}
+
+public struct MonitoFloatingTabBar<Tab: Hashable>: View {
+    public let items: [MonitoFloatingTabItem<Tab>]
+    @Binding public var selection: Tab
+    public var compact: Bool
+
+    @Namespace private var glassNamespace
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        items: [MonitoFloatingTabItem<Tab>],
+        selection: Binding<Tab>,
+        compact: Bool = false
+    ) {
+        self.items = items
+        self._selection = selection
+        self.compact = compact
+    }
+
+    public var body: some View {
+        HStack(spacing: compact ? 2 : 4) {
+            ForEach(items) { item in
+                let isActive = selection == item.id
+                Button {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                        selection = item.id
+                    }
+                } label: {
+                    VStack(spacing: 2.5) {
+                        Image(systemName: isActive ? item.activeImage : item.systemImage)
+                            .font(.system(size: compact ? 14.5 : 16.5, weight: .semibold))
+                        Text(item.title)
+                            .font(.system(size: compact ? 10.5 : 11, weight: isActive ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(isActive ? Color(hex: "#2563EB") : Color.primary.opacity(0.68))
+                    .padding(.horizontal, compact ? 13 : 25)
+                    .padding(.vertical, compact ? 7 : 7.5)
+                    .background {
+                        if isActive {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: colorScheme == .dark
+                                            ? [Color.white.opacity(0.22), Color.white.opacity(0.10)]
+                                            : [Color.white.opacity(0.62), Color.white.opacity(0.32)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            LinearGradient(
+                                                colors: colorScheme == .dark
+                                                    ? [Color.white.opacity(0.36), Color.white.opacity(0.06)]
+                                                    : [Color.white.opacity(0.86), Color.white.opacity(0.14)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            ),
+                                            lineWidth: 0.8
+                                        )
+                                )
+                                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.06), radius: 5, x: 0, y: 2)
+                                .matchedGeometryEffect(id: "monitoLiquidGlassActiveLens", in: glassNamespace)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4.5)
+        .monitoLiquidGlassCapsule()
     }
 }
 

@@ -256,6 +256,17 @@ public final class AppState: ObservableObject {
         return try await adapter.fetchProcesses(node: latestNode(for: node), secrets: secrets)
     }
 
+    public func applyLocalNodeBilling(_ billing: BillingAndPlanConfig, for node: ServerNode) {
+        guard var list = nodesByPanel[node.panelId],
+              let idx = list.firstIndex(where: { $0.id == node.id }) else {
+            return
+        }
+        list[idx].billing = billing
+        list[idx].tags = billing.extraTags
+        nodesByPanel[node.panelId] = list
+        publishWidgetSnapshots()
+    }
+
     public static func mergePingTaskLists(
         existing: [PingTaskSummary],
         incoming: [PingTaskSummary],

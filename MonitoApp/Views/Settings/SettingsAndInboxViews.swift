@@ -436,7 +436,7 @@ struct SettingsView: View {
                             .font(.body.weight(.medium))
                             .foregroundStyle(.primary)
                         Spacer()
-                        Text("1.2.7")
+                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.8")
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }

@@ -982,29 +982,187 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
 
     // MARK: - Node Config & Billing Update
 
-    public func updateNodeConfig(node: ServerNode, billing: BillingAndPlanConfig, secrets: PanelSecrets?) async throws {
-        let url = try makeURL("/api/admin/client/\(node.remoteID)/edit")
+    private func fetchAdminClientDict(uuid: String, secrets: PanelSecrets?) async throws -> [String: Any]? {
+        if let url = try? makeURL("/api/admin/client/\(uuid)") {
+            do {
+                let (data, _) = try await http.request(url: url, method: "GET", secrets: secrets, extraCookies: extraCookies)
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let nested = json["data"] as? [String: Any] {
+                        return nested
+                    }
+                    if json["uuid"] != nil || json["name"] != nil {
+                        return json
+                    }
+                }
+            } catch let err as PanelAdapterError {
+                switch err {
+                case .sessionExpired, .authenticationRequired:
+                    throw err
+                default:
+                    break
+                }
+            }
+        }
+        if let rpcRes = try? await callRPC2(method: "admin:getClient", params: ["uuid": uuid], secrets: secrets) as? [String: Any],
+           rpcRes["uuid"] != nil || rpcRes["name"] != nil {
+            return rpcRes
+        }
+        return nil
+    }
+
+    public func fetchNodeConfig(node: ServerNode, secrets: PanelSecrets?) async throws -> BillingAndPlanConfig {
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            guard let clientDict = try await fetchAdminClientDict(uuid: node.remoteID, secrets: activeSecrets) else {
+                return node.billing
+            }
+            return Self.parseBillingConfig(
+                from: clientDict,
+                fallbackIPv4: node.ipv4,
+                fallbackIPv6: node.ipv6
+            )
+        }
+    }
+
+    static func parseBillingConfig(
+        from clientDict: [String: Any],
+        fallbackIPv4: String = "",
+        fallbackIPv6: String = ""
+    ) -> BillingAndPlanConfig {
+        let tagsStr = (clientDict["tags"] as? String) ?? ""
+        let tags = tagsStr
+            .split(separator: ";")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let expiredAt = parseISO8601(clientDict["expired_at"] as? String ?? "")
+        let createdAt = parseISO8601(clientDict["created_at"] as? String ?? "")
+        let limitType = TrafficLimitType(rawValue: (clientDict["traffic_limit_type"] as? String) ?? "max") ?? .max
+        let publicRemarkRaw = (clientDict["public_remark"] as? String) ?? ""
+        let adminRemark = (clientDict["remark"] as? String) ?? ""
+        let rawCurrency = (clientDict["currency"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currency = (rawCurrency?.isEmpty == false) ? rawCurrency! : "$"
+
+        var bandwidth = ""
+        var routes: [String] = []
+        var hasPublicIPv4 = !((clientDict["ipv4"] as? String) ?? fallbackIPv4).isEmpty
+        var hasPublicIPv6 = !((clientDict["ipv6"] as? String) ?? fallbackIPv6).isEmpty
+
+        if let data = publicRemarkRaw.data(using: .utf8),
+           let remarkJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let bw = remarkJSON["bandwidth"] as? String {
+                bandwidth = bw
+            }
+            if let routeStr = remarkJSON["route"] as? String {
+                routes = routeStr
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            } else if let routeArr = remarkJSON["routes"] as? [String] {
+                routes = routeArr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            }
+            if let v4 = remarkJSON["ipv4"] as? Bool {
+                hasPublicIPv4 = v4
+            }
+            if let v6 = remarkJSON["ipv6"] as? Bool {
+                hasPublicIPv6 = v6
+            }
+        }
+
+        return BillingAndPlanConfig(
+            startDate: createdAt,
+            expiredAt: expiredAt,
+            autoRenewal: (clientDict["auto_renewal"] as? Bool) ?? false,
+            billingCycleDays: (clientDict["billing_cycle"] as? NSNumber)?.intValue ?? 30,
+            price: (clientDict["price"] as? NSNumber)?.doubleValue ?? 0,
+            currency: currency,
+            bandwidth: bandwidth,
+            trafficLimitBytes: max(0, (clientDict["traffic_limit"] as? NSNumber)?.int64Value ?? 0),
+            trafficLimitType: limitType,
+            hasPublicIPv4: hasPublicIPv4,
+            hasPublicIPv6: hasPublicIPv6,
+            networkRoutes: routes,
+            extraTags: tags,
+            publicRemarkRaw: publicRemarkRaw,
+            adminRemark: adminRemark
+        )
+    }
+
+    static func buildKomariEditPayload(
+        node: ServerNode,
+        billing: BillingAndPlanConfig,
+        existingServerClient: [String: Any]? = nil
+    ) -> [String: Any] {
+        let serverName = (existingServerClient?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? node.name
+        let serverGroup = (existingServerClient?["group"] as? String) ?? node.group
+        let serverRemark = (existingServerClient?["remark"] as? String) ?? ""
+        // Preserve server private remark if client-side node never fetched admin remark and didn't specify one
+        let resolvedRemark = (!billing.adminRemark.isEmpty || !node.billing.adminRemark.isEmpty)
+            ? billing.adminRemark
+            : serverRemark
+
         var payload: [String: Any] = [
             "uuid": node.remoteID,
-            "name": node.name,
-            "group": node.group,
-            "tags": billing.extraTags.joined(separator: ";"),
+            "name": serverName,
+            "group": serverGroup,
+            "tags": billing.extraTags
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ";"),
             "price": billing.price,
-            "billing_cycle": billing.billingCycleDays,
+            "billing_cycle": max(0, billing.billingCycleDays),
             "auto_renewal": billing.autoRenewal,
-            "currency": billing.currency,
-            "traffic_limit": billing.trafficLimitBytes,
+            "currency": billing.currency.isEmpty ? "$" : billing.currency,
+            "traffic_limit": max(0, billing.trafficLimitBytes),
             "traffic_limit_type": billing.trafficLimitType.rawValue,
             "public_remark": billing.publicRemarkRaw,
-            "remark": billing.adminRemark
+            "remark": resolvedRemark
         ]
+
+        if let weight = existingServerClient?["weight"] {
+            payload["weight"] = weight
+        }
+        if let hidden = existingServerClient?["hidden"] {
+            payload["hidden"] = hidden
+        }
+
         if let exp = billing.expiredAt {
-            payload["expired_at"] = ISO8601DateFormatter().string(from: exp)
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime]
+            fmt.timeZone = TimeZone(secondsFromGMT: 0)
+            payload["expired_at"] = fmt.string(from: exp)
         } else {
             payload["expired_at"] = NSNull()
         }
-        let body = try JSONSerialization.data(withJSONObject: payload)
-        _ = try await http.request(url: url, method: "POST", body: body, secrets: secrets, extraCookies: extraCookies)
+        return payload
+    }
+
+    public func updateNodeConfig(node: ServerNode, billing: BillingAndPlanConfig, secrets: PanelSecrets?) async throws {
+        try await performWithRecovery(secrets: secrets) { activeSecrets in
+            let existingServerClient = try? await fetchAdminClientDict(uuid: node.remoteID, secrets: activeSecrets)
+            let payload = Self.buildKomariEditPayload(
+                node: node,
+                billing: billing,
+                existingServerClient: existingServerClient
+            )
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let url = try makeURL("/api/admin/client/\(node.remoteID)/edit")
+            do {
+                let (data, _) = try await http.request(url: url, method: "POST", body: body, secrets: activeSecrets, extraCookies: extraCookies)
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let status = json["status"] as? String,
+                   status.lowercased() == "error" {
+                    let msg = (json["message"] as? String) ?? "Komari 保存配置失败"
+                    throw PanelAdapterError.serverError(msg)
+                }
+            } catch let err as PanelAdapterError {
+                switch err {
+                case .sessionExpired, .authenticationRequired:
+                    throw err
+                default:
+                    // Fallback to JSON-RPC2 admin:editClient if REST /edit route is unavailable
+                    _ = try await callRPC2(method: "admin:editClient", params: payload, secrets: activeSecrets)
+                }
+            }
+        }
     }
 
     // MARK: - Interactive Terminal WebSocket
@@ -1352,8 +1510,6 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         let os = (clientDict["os"] as? String) ?? "Linux"
         let tagsStr = (clientDict["tags"] as? String) ?? ""
         let tags = tagsStr.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let expiredAt = Self.parseISO8601(clientDict["expired_at"] as? String ?? "")
-        let createdAt = Self.parseISO8601(clientDict["created_at"] as? String ?? "")
 
         let memTotal = (statusDict["ram_total"] as? NSNumber)?.int64Value ?? (clientDict["mem_total"] as? NSNumber)?.int64Value ?? 0
         let swapTotal = (statusDict["swap_total"] as? NSNumber)?.int64Value ?? (clientDict["swap_total"] as? NSNumber)?.int64Value ?? 0
@@ -1394,24 +1550,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             updatedAt: Self.parseISO8601(statusDict["time"] as? String ?? "") ?? Date()
         )
 
-        let limitType = TrafficLimitType(rawValue: (clientDict["traffic_limit_type"] as? String) ?? "max") ?? .max
-        let billing = BillingAndPlanConfig(
-            startDate: createdAt,
-            expiredAt: expiredAt,
-            autoRenewal: (clientDict["auto_renewal"] as? Bool) ?? false,
-            billingCycleDays: (clientDict["billing_cycle"] as? Int) ?? 30,
-            price: (clientDict["price"] as? NSNumber)?.doubleValue ?? 0,
-            currency: (clientDict["currency"] as? String) ?? "USD",
-            bandwidth: "",
-            trafficLimitBytes: (clientDict["traffic_limit"] as? NSNumber)?.int64Value ?? 0,
-            trafficLimitType: limitType,
-            hasPublicIPv4: !((clientDict["ipv4"] as? String) ?? "").isEmpty,
-            hasPublicIPv6: !((clientDict["ipv6"] as? String) ?? "").isEmpty,
-            networkRoutes: [],
-            extraTags: tags,
-            publicRemarkRaw: (clientDict["public_remark"] as? String) ?? "",
-            adminRemark: (clientDict["remark"] as? String) ?? ""
-        )
+        let billing = Self.parseBillingConfig(from: clientDict)
 
         let isOnline = (statusDict["online"] as? Bool) ?? (metrics.uptimeSeconds > 0 && abs(Date().timeIntervalSince(metrics.updatedAt)) < 120)
         return ServerNode(

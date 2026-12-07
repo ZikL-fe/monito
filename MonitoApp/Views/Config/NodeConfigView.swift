@@ -27,14 +27,42 @@ struct NodeConfigView: View {
     @State private var routesText: String = ""
     @State private var extraTagsText: String = ""
     @State private var rawRemarkText: String = ""
+    @State private var adminRemarkText: String = ""
 
+    @State private var loadedBilling: BillingAndPlanConfig?
+    @State private var isLoadingRemote = false
     @State private var isSaving = false
     @State private var saveFeedback: String?
+    @State private var saveSucceeded = true
+
+    private static let presetCycleDays: [(Int, String)] = [
+        (0, "一次性"),
+        (1, "天"),
+        (7, "周"),
+        (30, "月"),
+        (90, "季"),
+        (180, "半年"),
+        (365, "年"),
+        (730, "两年")
+    ]
+
+    private static let presetCurrencies: [String] = [
+        "$", "¥", "€", "£", "HK$", "NT$", "USD", "CNY", "EUR", "HKD"
+    ]
 
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                HStack {
+                HStack(spacing: 10) {
+                    if isLoadingRemote {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("同步最新配置...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Button {
                         Task { await saveChanges() }
@@ -47,16 +75,17 @@ struct NodeConfigView: View {
                             .padding(.vertical, 8)
                             .monitoPillGlass()
                     }
-                    .disabled(isSaving || !node.capabilities.supportsConfigEdit)
+                    .disabled(isSaving || isLoadingRemote || !node.capabilities.supportsConfigEdit)
                 }
 
                 if let saveFeedback {
+                    let color: Color = saveSucceeded ? .green : .red
                     Text(saveFeedback)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(color)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Color.green.opacity(0.12), in: Capsule())
+                        .background(color.opacity(0.12), in: Capsule())
                 }
 
                 // Public Remark Mode Selector (Poster 5)
@@ -149,10 +178,12 @@ struct NodeConfigView: View {
                             .fixedSize(horizontal: true, vertical: false)
                         Spacer()
                         Picker("周期", selection: $billingCycleDays) {
-                            Text("天").tag(1)
-                            Text("月").tag(30)
-                            Text("季").tag(90)
-                            Text("年").tag(365)
+                            ForEach(Self.presetCycleDays, id: \.0) { item in
+                                Text(item.1).tag(item.0)
+                            }
+                            if !Self.presetCycleDays.contains(where: { $0.0 == billingCycleDays }) {
+                                Text("\(billingCycleDays) 天").tag(billingCycleDays)
+                            }
                         }
                         .pickerStyle(.menu)
                     }
@@ -189,10 +220,12 @@ struct NodeConfigView: View {
                             .multilineTextAlignment(.trailing)
                             .frame(width: 90)
                         Picker("币种", selection: $currency) {
-                            Text("USD").tag("USD")
-                            Text("CNY").tag("CNY")
-                            Text("EUR").tag("EUR")
-                            Text("HKD").tag("HKD")
+                            ForEach(Self.presetCurrencies, id: \.self) { sym in
+                                Text(sym).tag(sym)
+                            }
+                            if !Self.presetCurrencies.contains(currency) && !currency.isEmpty {
+                                Text(currency).tag(currency)
+                            }
                         }
                         .labelsHidden()
                     }
@@ -230,16 +263,20 @@ struct NodeConfigView: View {
                     Divider()
                     configTextField("网络路由", placeholder: "以英文逗号分隔多个", text: $routesText)
                     Divider()
-                    configTextField("额外备注", placeholder: "以英文逗号分隔多个", text: $extraTagsText)
+                    configTextField("标签", placeholder: "以逗号或分号分隔", text: $extraTagsText)
+                    Divider()
+                    configTextField("私有备注", placeholder: "仅管理员可见备注", text: $adminRemarkText)
                 }
                 .padding(16)
                 .monitoCard(cornerRadius: 22, isGlass: appState.appearance.enableLiquidGlass)
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
-            .padding(.bottom, 92)
+            .padding(.bottom, 108)
         }
-        .onAppear { loadFromNode() }
+        .task(id: node.id) {
+            await loadConfig()
+        }
     }
 
     private func configTextField(_ title: String, placeholder: String, text: Binding<String>) -> some View {
@@ -255,8 +292,28 @@ struct NodeConfigView: View {
         }
     }
 
-    private func loadFromNode() {
-        let b = node.billing
+    private func loadConfig() async {
+        loadFromBilling(node.billing)
+        guard node.capabilities.supportsConfigEdit,
+              let panel = appState.panels.first(where: { $0.id == node.panelId }) else {
+            return
+        }
+        isLoadingRemote = true
+        defer { isLoadingRemote = false }
+
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
+        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        if let remoteBilling = try? await adapter.fetchNodeConfig(node: node, secrets: secrets) {
+            loadFromBilling(remoteBilling)
+        }
+    }
+
+    private func loadFromBilling(_ b: BillingAndPlanConfig) {
+        loadedBilling = b
         startDate = b.startDate ?? Date()
         if let exp = b.expiredAt {
             hasExpiry = true
@@ -265,19 +322,53 @@ struct NodeConfigView: View {
             hasExpiry = false
         }
         autoRenewal = b.autoRenewal
-        billingCycleDays = b.billingCycleDays > 0 ? b.billingCycleDays : 30
-        priceText = String(format: "%.2f", b.price)
-        currency = b.currency.isEmpty ? "USD" : b.currency
+        billingCycleDays = max(0, b.billingCycleDays)
+        priceText = Self.formatPrice(b.price)
+        currency = b.currency.isEmpty ? "$" : b.currency
         bandwidth = b.bandwidth
-        if b.trafficLimitBytes > 0 {
-            trafficQuotaText = String(format: "%.0f", Double(b.trafficLimitBytes) / 1_073_741_824.0)
-        }
+        trafficQuotaText = Self.formatQuotaGB(bytes: b.trafficLimitBytes)
         trafficLimitType = b.trafficLimitType
         hasPublicIPv4 = b.hasPublicIPv4
         hasPublicIPv6 = b.hasPublicIPv6
         routesText = b.networkRoutes.joined(separator: ",")
         extraTagsText = b.extraTags.joined(separator: ",")
         rawRemarkText = b.publicRemarkRaw
+        adminRemarkText = b.adminRemark
+
+        if !b.publicRemarkRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !Self.isStructuredRemarkJSON(b.publicRemarkRaw) {
+            remarkMode = .rawText
+        } else {
+            remarkMode = .customFields
+        }
+    }
+
+    private static func isStructuredRemarkJSON(_ raw: String) -> Bool {
+        guard let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return dict["bandwidth"] != nil || dict["route"] != nil || dict["routes"] != nil || dict["ipv4"] != nil || dict["ipv6"] != nil
+    }
+
+    private static func formatPrice(_ price: Double) -> String {
+        if price == 0 { return "0" }
+        if price == -1 { return "-1" }
+        if abs(price.rounded() - price) < 0.0001 {
+            return String(format: "%.0f", price)
+        }
+        return String(format: "%.2f", price)
+    }
+
+    private static func formatQuotaGB(bytes: Int64) -> String {
+        guard bytes > 0 else { return "" }
+        let gb = Double(bytes) / 1_073_741_824.0
+        if abs(gb.rounded() - gb) < 0.001 {
+            return String(format: "%.0f", gb.rounded())
+        }
+        let formatted = String(format: "%.2f", gb)
+        return formatted
+            .replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
     }
 
     private func saveChanges() async {
@@ -285,32 +376,65 @@ struct NodeConfigView: View {
         saveFeedback = nil
         defer { isSaving = false }
 
-        let quotaGB = Double(trafficQuotaText.trimmingCharacters(in: .whitespaces)) ?? 0
-        let quotaBytes = Int64(max(0, quotaGB) * 1_073_741_824.0)
-        let routes = routesText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let tags = extraTagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let trimmedQuota = trafficQuotaText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quotaBytes: Int64
+        if let loaded = loadedBilling,
+           trimmedQuota == Self.formatQuotaGB(bytes: loaded.trafficLimitBytes) {
+            // Preserve exact byte count when user didn't modify traffic quota
+            quotaBytes = loaded.trafficLimitBytes
+        } else {
+            let quotaGB = Double(trimmedQuota) ?? 0
+            quotaBytes = Int64((max(0, quotaGB) * 1_073_741_824.0).rounded())
+        }
+
+        let routes = routesText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let tags = extraTagsText
+            .components(separatedBy: CharacterSet(charactersIn: ",;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
 
         var remarkOut = rawRemarkText
         if remarkMode == .customFields {
-            let dict: [String: Any] = [
-                "bandwidth": bandwidth,
-                "route": routes.joined(separator: ","),
-                "ipv4": hasPublicIPv4,
-                "ipv6": hasPublicIPv6
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: dict),
-               let str = String(data: data, encoding: .utf8) {
-                remarkOut = str
+            let trimmedRaw = rawRemarkText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = trimmedRaw.data(using: .utf8),
+               var existingDict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                existingDict["bandwidth"] = bandwidth
+                existingDict["route"] = routes.joined(separator: ",")
+                existingDict["ipv4"] = hasPublicIPv4
+                existingDict["ipv6"] = hasPublicIPv6
+                if let merged = try? JSONSerialization.data(withJSONObject: existingDict),
+                   let str = String(data: merged, encoding: .utf8) {
+                    remarkOut = str
+                }
+            } else if !bandwidth.isEmpty || !routes.isEmpty || !trimmedRaw.isEmpty {
+                let dict: [String: Any] = [
+                    "bandwidth": bandwidth,
+                    "route": routes.joined(separator: ","),
+                    "ipv4": hasPublicIPv4,
+                    "ipv6": hasPublicIPv6
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: dict),
+                   let str = String(data: data, encoding: .utf8) {
+                    remarkOut = str
+                }
+            } else {
+                remarkOut = ""
             }
         }
+
+        let trimmedPrice = priceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedPrice = Double(trimmedPrice) ?? (loadedBilling?.price ?? 0)
 
         let updatedBilling = BillingAndPlanConfig(
             startDate: startDate,
             expiredAt: hasExpiry ? expiredAt : nil,
             autoRenewal: autoRenewal,
-            billingCycleDays: billingCycleDays,
-            price: Double(priceText) ?? 0,
-            currency: currency,
+            billingCycleDays: max(0, billingCycleDays),
+            price: parsedPrice,
+            currency: currency.isEmpty ? "$" : currency,
             bandwidth: bandwidth,
             trafficLimitBytes: quotaBytes,
             trafficLimitType: trafficLimitType,
@@ -319,7 +443,7 @@ struct NodeConfigView: View {
             networkRoutes: routes,
             extraTags: tags,
             publicRemarkRaw: remarkOut,
-            adminRemark: node.billing.adminRemark
+            adminRemark: adminRemarkText
         )
 
         guard let panelIndex = appState.panels.firstIndex(where: { $0.id == node.panelId }) else { return }
@@ -335,17 +459,27 @@ struct NodeConfigView: View {
             appState.saveToDisk()
         }
 
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let adapter = PanelAdapterFactory.makeAdapter(
+            for: panel,
+            timeoutSeconds: TimeInterval(appState.appearance.requestTimeoutSeconds),
+            customHeaders: appState.appearance.enabledCustomHeaderDictionary
+        )
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             try await adapter.updateNodeConfig(node: node, billing: updatedBilling, secrets: secrets)
+            loadedBilling = updatedBilling
+            appState.applyLocalNodeBilling(updatedBilling, for: node)
+            saveSucceeded = true
             saveFeedback = "已保存并同步"
             await appState.refreshPanel(panel)
         } catch {
             if panel.type == .ssh {
+                appState.applyLocalNodeBilling(updatedBilling, for: node)
+                saveSucceeded = true
                 saveFeedback = "已保存到本地 SSH 配置"
                 await appState.refreshPanel(panel)
             } else {
+                saveSucceeded = false
                 saveFeedback = "保存失败: \(error.localizedDescription)"
             }
         }

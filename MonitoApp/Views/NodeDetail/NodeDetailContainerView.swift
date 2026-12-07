@@ -91,9 +91,13 @@ struct NodeDetailContainerView: View {
             }
 
             // Bottom Floating 5-Tab Liquid Glass Capsule (IMG_0150 / IMG_0151)
-            floatingTabCapsule
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
+            MonitoFloatingTabBar(
+                items: Self.floatingTabItems,
+                selection: $selectedTab,
+                compact: true
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
         }
         .navigationBarBackButtonHidden(true)
         .navigationBarHidden(true)
@@ -116,7 +120,7 @@ struct NodeDetailContainerView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 40, height: 40)
-                    .monitoPillGlass()
+                    .monitoLiquidGlassCapsule()
             }
             .buttonStyle(.plain)
             .fixedSize()
@@ -151,7 +155,7 @@ struct NodeDetailContainerView: View {
                         }
                     }
                     .frame(width: 40, height: 40)
-                    .monitoPillGlass()
+                    .monitoLiquidGlassCapsule()
                 }
                 .buttonStyle(.plain)
                 .disabled(isRefreshing)
@@ -182,37 +186,13 @@ struct NodeDetailContainerView: View {
         }
     }
 
-    private var floatingTabCapsule: some View {
-        HStack(spacing: 2) {
-            ForEach(NodeDetailTab.allCases) { tab in
-                let isSelected = selectedTab == tab
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        selectedTab = tab
-                    }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 17, weight: isSelected ? .semibold : .regular))
-                        Text(tab.title)
-                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .foregroundStyle(isSelected ? Color.blue : Color.primary.opacity(0.68))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(
-                        isSelected ? Color.blue.opacity(0.11) : Color.clear,
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .monitoPillGlass()
+    private static let floatingTabItems: [MonitoFloatingTabItem<NodeDetailTab>] = NodeDetailTab.allCases.map { tab in
+        MonitoFloatingTabItem(
+            id: tab,
+            title: tab.title,
+            systemImage: tab.icon,
+            activeImage: tab.icon
+        )
     }
 
     private func refreshAllDetail() async {

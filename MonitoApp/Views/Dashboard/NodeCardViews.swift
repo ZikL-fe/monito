@@ -67,96 +67,48 @@ struct NodeCardRouterView: View {
     }
 }
 
-// MARK: - Cold-Start Skeleton Card (IMG_0146 before node list arrives)
-
-struct GradientSkeletonPlaceholderCard: View {
+struct SkeletonNodeCardRouterView: View {
     let index: Int
-    let flagStyle: FlagStyle
+    let appearance: AppearanceSettings
 
     var body: some View {
-        let palette = MonitoGradientPalette.palette(forIndex: index)
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 10) {
-                RoundedRectangle(cornerRadius: flagStyle == .square ? 5 : 12, style: .continuous)
-                    .fill(Color.white.opacity(0.14))
-                    .frame(width: flagStyle == .square ? 30 : 24, height: 21)
-
-                SkeletonShimmerPill(width: 112, height: 18, isDarkSurface: true)
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 10) {
-                    VStack(spacing: 4) {
-                        Text("↓").foregroundStyle(Color(hex: "#60A5FA"))
-                        Text("↑").foregroundStyle(Color(hex: "#34D399"))
-                    }
-                    .font(.system(size: 11, weight: .bold))
-
-                    VStack(alignment: .trailing, spacing: 5) {
-                        SkeletonShimmerPill(width: 68, height: 13, isDarkSurface: true)
-                        SkeletonShimmerPill(width: 68, height: 13, isDarkSurface: true)
-                    }
-                }
-            }
-
-            HStack(spacing: 12) {
-                skeletonMetricLabel(icon: "gauge.with.dots.needle.bottom.50percent", title: "CPU", tint: Color(hex: "#60A5FA"))
-                skeletonMetricLabel(icon: "square.stack.3d.up.fill", title: "内存", tint: Color(hex: "#34D399"))
-                skeletonMetricLabel(icon: "internaldrive.fill", title: "磁盘", tint: Color(hex: "#38BDF8"))
-            }
-
-            VStack(spacing: 7) {
-                skeletonStatRow(icon: "gauge.with.dots.needle.67percent", label: "负载")
-                skeletonStatRow(icon: "clock", label: "运行时间")
-                skeletonStatRow(icon: "arrow.up", label: "上传总量")
-                skeletonStatRow(icon: "arrow.down", label: "下载总量")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 15)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [palette.topLeading, palette.bottomTrailing],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(palette.border, lineWidth: 0.9)
-        )
-        .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
-    }
-
-    private func skeletonMetricLabel(icon: String, title: String, tint: Color) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(tint)
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.75))
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            SkeletonShimmerPill(width: 28, height: 13, isDarkSurface: true)
-        }
-    }
-
-    private func skeletonStatRow(icon: String, label: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color(hex: "#93C5FD").opacity(0.85))
-                .frame(width: 14)
-            Text(label)
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.72))
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            SkeletonShimmerPill(width: 104, height: 13, isDarkSurface: true)
+        switch appearance.cardStyle {
+        case .gradient:
+            GradientNodeCardView(
+                node: nil,
+                index: index,
+                appearance: appearance,
+                connectionState: .connecting,
+                isSkeleton: true
+            )
+        case .full:
+            FullNodeCardView(
+                node: nil,
+                appearance: appearance,
+                connectionState: .connecting,
+                isSkeleton: true
+            )
+        case .collapsed:
+            CollapsedNodeCardView(
+                node: nil,
+                appearance: appearance,
+                connectionState: .connecting,
+                isSkeleton: true
+            )
+        case .widgetGlass:
+            GlassWidgetNodeCardView(
+                node: nil,
+                appearance: appearance,
+                connectionState: .connecting,
+                isSkeleton: true
+            )
+        case .segmented:
+            SegmentedNodeCardView(
+                node: nil,
+                appearance: appearance,
+                connectionState: .connecting,
+                isSkeleton: true
+            )
         }
     }
 }
@@ -164,7 +116,7 @@ struct GradientSkeletonPlaceholderCard: View {
 // MARK: - 0. Rich Dark Gradient Card (Matches IMG_0145 & IMG_0146)
 
 private struct GradientNodeCardView: View {
-    let node: ServerNode
+    let node: ServerNode?
     let index: Int
     let appearance: AppearanceSettings
     let connectionState: ConnectionState
@@ -177,37 +129,47 @@ private struct GradientNodeCardView: View {
         VStack(alignment: .leading, spacing: isCompact ? 11 : 13) {
             // Header: Flag + Name (+ optional temp/offline) + Stacked ↓ / ↑ speeds
             HStack(alignment: .center, spacing: 10) {
-                FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                if let node {
+                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                } else {
+                    RoundedRectangle(cornerRadius: appearance.flagStyle == .square ? 5 : 12, style: .continuous)
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: appearance.flagStyle == .square ? 29 : 24, height: 21)
+                }
 
                 HStack(spacing: 6) {
-                    Text(node.name)
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                    if let node {
+                        Text(node.name)
+                            .font(.system(size: 19, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
 
-                    if !node.isOnline {
-                        Text("离线")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Color(hex: "#FCA5A5"))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.red.opacity(0.28), in: Capsule())
-                    } else if connectionState.isExpiredOrFailed {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 6, height: 6)
-                    } else if let temp = node.metrics.temperatureCelsius, appearance.showCPUTemperature, temp > 0, !isSkeleton {
-                        Text(String(format: "%.0f°", temp))
-                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Color(hex: "#FDBA74"))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.22), in: Capsule())
+                        if !node.isOnline {
+                            Text("离线")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color(hex: "#FCA5A5"))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.red.opacity(0.28), in: Capsule())
+                        } else if connectionState.isExpiredOrFailed {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                        } else if let temp = node.metrics.temperatureCelsius, appearance.showCPUTemperature, temp > 0, !isSkeleton {
+                            Text(String(format: "%.0f°", temp))
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(Color(hex: "#FDBA74"))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.22), in: Capsule())
+                        }
+                    } else {
+                        SkeletonShimmerPill(width: 112, height: 18, isDarkSurface: true)
                     }
                 }
 
@@ -223,10 +185,10 @@ private struct GradientNodeCardView: View {
                     .font(.system(size: 11, weight: .bold))
 
                     VStack(alignment: .trailing, spacing: 3) {
-                        if isSkeleton {
+                        if isSkeleton || node == nil {
                             SkeletonShimmerPill(width: 68, height: 13, isDarkSurface: true)
                             SkeletonShimmerPill(width: 68, height: 13, isDarkSurface: true)
-                        } else {
+                        } else if let node {
                             Text(Formatters.speed(node.metrics.netDownBps))
                                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.95))
@@ -244,29 +206,32 @@ private struct GradientNodeCardView: View {
             }
 
             // Middle row: 3 horizontal compact metric bars (CPU, 内存, 磁盘)
+            let cpuPercent = node?.metrics.cpuPercent ?? 0
+            let ramPercent = node?.metrics.ramPercent ?? 0
+            let diskPercent = node?.metrics.diskPercent ?? 0
             HStack(spacing: 12) {
                 GradientMetricBar(
                     icon: "gauge.with.dots.needle.bottom.50percent",
                     title: "CPU",
-                    percent: node.metrics.cpuPercent,
+                    percent: cpuPercent,
                     iconTint: Color(hex: "#60A5FA"),
-                    barTint: metricTint(for: node.metrics.cpuPercent, defaultColor: Color(hex: "#3B82F6")),
+                    barTint: metricTint(for: cpuPercent, defaultColor: Color(hex: "#3B82F6")),
                     isSkeleton: isSkeleton
                 )
                 GradientMetricBar(
                     icon: "square.stack.3d.up.fill",
                     title: "内存",
-                    percent: node.metrics.ramPercent,
+                    percent: ramPercent,
                     iconTint: Color(hex: "#34D399"),
-                    barTint: metricTint(for: node.metrics.ramPercent, defaultColor: Color(hex: "#34D399")),
+                    barTint: metricTint(for: ramPercent, defaultColor: Color(hex: "#34D399")),
                     isSkeleton: isSkeleton
                 )
                 GradientMetricBar(
                     icon: "internaldrive.fill",
                     title: "磁盘",
-                    percent: node.metrics.diskPercent,
+                    percent: diskPercent,
                     iconTint: Color(hex: "#38BDF8"),
-                    barTint: diskTint(for: node.metrics.diskPercent),
+                    barTint: diskTint(for: diskPercent),
                     isSkeleton: isSkeleton
                 )
             }
@@ -277,26 +242,26 @@ private struct GradientNodeCardView: View {
                     GradientStatRow(
                         icon: "gauge.with.dots.needle.67percent",
                         label: "负载",
-                        value: String(format: "%.2f / %.2f / %.2f", node.metrics.load1, node.metrics.load5, node.metrics.load15),
-                        isSkeleton: isSkeleton
+                        value: node.map { String(format: "%.2f / %.2f / %.2f", $0.metrics.load1, $0.metrics.load5, $0.metrics.load15) } ?? "",
+                        isSkeleton: isSkeleton || node == nil
                     )
                     GradientStatRow(
                         icon: "clock",
                         label: "运行时间",
-                        value: Formatters.uptime(node.metrics.uptimeSeconds),
-                        isSkeleton: isSkeleton
+                        value: node.map { Formatters.uptime($0.metrics.uptimeSeconds) } ?? "",
+                        isSkeleton: isSkeleton || node == nil
                     )
                     GradientStatRow(
                         icon: "arrow.up",
                         label: "上传总量",
-                        value: Formatters.bytesCompact(node.metrics.totalUpBytes),
-                        isSkeleton: isSkeleton
+                        value: node.map { Formatters.bytesCompact($0.metrics.totalUpBytes) } ?? "",
+                        isSkeleton: isSkeleton || node == nil
                     )
                     GradientStatRow(
                         icon: "arrow.down",
                         label: "下载总量",
-                        value: Formatters.bytesCompact(node.metrics.totalDownBytes),
-                        isSkeleton: isSkeleton
+                        value: node.map { Formatters.bytesCompact($0.metrics.totalDownBytes) } ?? "",
+                        isSkeleton: isSkeleton || node == nil
                     )
                 }
             }
@@ -365,21 +330,19 @@ private struct GradientMetricBar: View {
                 }
             }
 
-            if !isSkeleton {
-                GeometryReader { geo in
-                    let clamped = min(1, max(0, percent / 100.0))
-                    ZStack(alignment: .leading) {
+            GeometryReader { geo in
+                let clamped = min(1, max(0, percent / 100.0))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(isSkeleton ? 0.07 : 0.14))
+                    if !isSkeleton && clamped > 0 {
                         Capsule()
-                            .fill(Color.white.opacity(0.14))
-                        if clamped > 0 {
-                            Capsule()
-                                .fill(barTint)
-                                .frame(width: max(4, geo.size.width * clamped))
-                        }
+                            .fill(barTint)
+                            .frame(width: max(4, geo.size.width * clamped))
                     }
                 }
-                .frame(height: 3.5)
             }
+            .frame(height: 3.5)
         }
     }
 }
@@ -417,7 +380,7 @@ private struct GradientStatRow: View {
 // MARK: - 1. Full Card Style (Light / System Adaptive)
 
 private struct FullNodeCardView: View {
-    let node: ServerNode
+    let node: ServerNode?
     let appearance: AppearanceSettings
     let connectionState: ConnectionState
     let isSkeleton: Bool
@@ -426,39 +389,54 @@ private struct FullNodeCardView: View {
         VStack(alignment: .leading, spacing: 11) {
             // Header: Flag + Name + Temp/Group + Online Pill
             HStack(spacing: 10) {
-                FlagBadge(region: node.region, style: appearance.flagStyle, size: 26)
+                if let node {
+                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 26)
+                } else {
+                    RoundedRectangle(cornerRadius: appearance.flagStyle == .square ? 5 : 13, style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: appearance.flagStyle == .square ? 31 : 26, height: 22)
+                }
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(node.name)
-                            .font(.headline.weight(.bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        if let temp = node.metrics.temperatureCelsius, appearance.showCPUTemperature, temp > 0, !isSkeleton {
-                            Text(String(format: "%.0f°C", temp))
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.orange)
+                    if let node {
+                        HStack(spacing: 6) {
+                            Text(node.name)
+                                .font(.headline.weight(.bold))
                                 .lineLimit(1)
-                                .fixedSize()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.12), in: Capsule())
+                                .minimumScaleFactor(0.8)
+                            if let temp = node.metrics.temperatureCelsius, appearance.showCPUTemperature, temp > 0, !isSkeleton {
+                                Text(String(format: "%.0f°C", temp))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.12), in: Capsule())
+                            }
                         }
-                    }
-                    HStack(spacing: 5) {
-                        Text(node.os)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if !node.group.isEmpty {
-                            Text("· \(node.group)")
+                        HStack(spacing: 5) {
+                            Text(node.os)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                            if !node.group.isEmpty {
+                                Text("· \(node.group)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
+                    } else {
+                        SkeletonShimmerPill(width: 110, height: 15, isDarkSurface: false)
+                        SkeletonShimmerPill(width: 72, height: 10, isDarkSurface: false)
                     }
                 }
                 Spacer(minLength: 6)
-                OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
+                if let node {
+                    OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
+                } else {
+                    SkeletonShimmerPill(width: 48, height: 22, isDarkSurface: false)
+                }
             }
 
             // Three inline metric bars
@@ -466,37 +444,37 @@ private struct FullNodeCardView: View {
                 PosterMetricBar(
                     icon: "cpu",
                     title: "CPU",
-                    valueText: String(format: "%.0f%%", node.metrics.cpuPercent),
-                    progress: node.metrics.cpuPercent / 100.0,
+                    valueText: String(format: "%.0f%%", node?.metrics.cpuPercent ?? 0),
+                    progress: (node?.metrics.cpuPercent ?? 0) / 100.0,
                     tint: Color(hex: "#3B82F6"),
-                    isSkeleton: isSkeleton
+                    isSkeleton: isSkeleton || node == nil
                 )
                 PosterMetricBar(
                     icon: "square.stack.3d.up",
                     title: "内存",
-                    valueText: String(format: "%.0f%%", node.metrics.ramPercent),
-                    progress: node.metrics.ramPercent / 100.0,
+                    valueText: String(format: "%.0f%%", node?.metrics.ramPercent ?? 0),
+                    progress: (node?.metrics.ramPercent ?? 0) / 100.0,
                     tint: Color(hex: "#F59E0B"),
-                    isSkeleton: isSkeleton
+                    isSkeleton: isSkeleton || node == nil
                 )
                 PosterMetricBar(
                     icon: "internaldrive",
                     title: "磁盘",
-                    valueText: String(format: "%.0f%%", node.metrics.diskPercent),
-                    progress: node.metrics.diskPercent / 100.0,
+                    valueText: String(format: "%.0f%%", node?.metrics.diskPercent ?? 0),
+                    progress: (node?.metrics.diskPercent ?? 0) / 100.0,
                     tint: Color(hex: "#10B981"),
-                    isSkeleton: isSkeleton
+                    isSkeleton: isSkeleton || node == nil
                 )
             }
 
             if !appearance.collapseCards {
                 // Footer: Speeds + Latency + Uptime
                 HStack(spacing: 8) {
-                    if isSkeleton {
+                    if isSkeleton || node == nil {
                         SkeletonShimmerPill(width: 110, height: 12, isDarkSurface: false)
                         Spacer(minLength: 4)
                         SkeletonShimmerPill(width: 60, height: 12, isDarkSurface: false)
-                    } else {
+                    } else if let node {
                         HStack(spacing: 8) {
                             Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
                                 .font(.caption.weight(.medium).monospacedDigit())
@@ -561,18 +539,18 @@ private struct PosterMetricBar: View {
                         .layoutPriority(1)
                 }
             }
-            if !isSkeleton {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(tint.opacity(0.16))
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(tint.opacity(isSkeleton ? 0.08 : 0.16))
+                    if !isSkeleton {
                         Capsule()
                             .fill(tint)
                             .frame(width: geo.size.width * min(1, max(0, progress)))
                     }
                 }
-                .frame(height: 4.5)
             }
+            .frame(height: 4.5)
         }
     }
 }
@@ -580,25 +558,30 @@ private struct PosterMetricBar: View {
 // MARK: - 2. Collapsed Compact Card Style
 
 private struct CollapsedNodeCardView: View {
-    let node: ServerNode
+    let node: ServerNode?
     let appearance: AppearanceSettings
     let connectionState: ConnectionState
     let isSkeleton: Bool
 
     var body: some View {
         HStack(spacing: 10) {
-            FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
-            Circle()
-                .fill(node.isOnline ? Color(hex: "#16A34A") : Color.red)
-                .frame(width: 7, height: 7)
-            Text(node.name)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Spacer(minLength: 4)
-            if isSkeleton {
-                SkeletonShimmerPill(width: 84, height: 14, isDarkSurface: false)
+            if let node {
+                FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                Circle()
+                    .fill(node.isOnline ? Color(hex: "#16A34A") : Color.red)
+                    .frame(width: 7, height: 7)
+                Text(node.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             } else {
+                SkeletonShimmerPill(width: 24, height: 18, isDarkSurface: false)
+                SkeletonShimmerPill(width: 100, height: 14, isDarkSurface: false)
+            }
+            Spacer(minLength: 4)
+            if isSkeleton || node == nil {
+                SkeletonShimmerPill(width: 84, height: 14, isDarkSurface: false)
+            } else if let node {
                 Text(String(format: "C %.0f%%", node.metrics.cpuPercent))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Color(hex: "#3B82F6"))
@@ -631,7 +614,7 @@ private struct CollapsedNodeCardView: View {
 // MARK: - 3. Komari Glassmorphism Widget Style Card (with Latency)
 
 private struct GlassWidgetNodeCardView: View {
-    let node: ServerNode
+    let node: ServerNode?
     let appearance: AppearanceSettings
     let connectionState: ConnectionState
     let isSkeleton: Bool
@@ -639,43 +622,53 @@ private struct GlassWidgetNodeCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
-                Text(node.name)
-                    .font(.headline.weight(.bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                Spacer(minLength: 6)
-                if let ms = node.metrics.latencyMs, ms >= 0, !isSkeleton {
-                    HStack(spacing: 4) {
-                        Image(systemName: "antenna.radiowaves.left.and.right")
-                        Text("\(ms)ms")
+                if let node {
+                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                    Text(node.name)
+                        .font(.headline.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 6)
+                    if let ms = node.metrics.latencyMs, ms >= 0, !isSkeleton {
+                        HStack(spacing: 4) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                            Text("\(ms)ms")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color(hex: "#3B82F6"))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.1), in: Capsule())
                     }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Color(hex: "#3B82F6"))
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.blue.opacity(0.1), in: Capsule())
+                    OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
+                } else {
+                    SkeletonShimmerPill(width: 28, height: 20, isDarkSurface: false)
+                    SkeletonShimmerPill(width: 110, height: 16, isDarkSurface: false)
+                    Spacer(minLength: 6)
+                    SkeletonShimmerPill(width: 48, height: 22, isDarkSurface: false)
                 }
-                OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
             }
 
             HStack(spacing: 12) {
-                RingGaugeView(progress: isSkeleton ? 0 : node.metrics.cpuPercent / 100.0, centerText: isSkeleton ? "…" : String(format: "%.0f%%", node.metrics.cpuPercent), tint: Color(hex: "#3B82F6"), lineWidth: 5)
+                let cpu = node?.metrics.cpuPercent ?? 0
+                let ram = node?.metrics.ramPercent ?? 0
+                let disk = node?.metrics.diskPercent ?? 0
+                RingGaugeView(progress: (isSkeleton || node == nil) ? 0 : cpu / 100.0, centerText: (isSkeleton || node == nil) ? "…" : String(format: "%.0f%%", cpu), tint: Color(hex: "#3B82F6"), lineWidth: 5)
                     .frame(width: 44, height: 44)
-                RingGaugeView(progress: isSkeleton ? 0 : node.metrics.ramPercent / 100.0, centerText: isSkeleton ? "…" : String(format: "%.0f%%", node.metrics.ramPercent), tint: .purple, lineWidth: 5)
+                RingGaugeView(progress: (isSkeleton || node == nil) ? 0 : ram / 100.0, centerText: (isSkeleton || node == nil) ? "…" : String(format: "%.0f%%", ram), tint: .purple, lineWidth: 5)
                     .frame(width: 44, height: 44)
-                RingGaugeView(progress: isSkeleton ? 0 : node.metrics.diskPercent / 100.0, centerText: isSkeleton ? "…" : String(format: "%.0f%%", node.metrics.diskPercent), tint: Color(hex: "#10B981"), lineWidth: 5)
+                RingGaugeView(progress: (isSkeleton || node == nil) ? 0 : disk / 100.0, centerText: (isSkeleton || node == nil) ? "…" : String(format: "%.0f%%", disk), tint: Color(hex: "#10B981"), lineWidth: 5)
                     .frame(width: 44, height: 44)
 
                 Spacer(minLength: 4)
-                if isSkeleton {
+                if isSkeleton || node == nil {
                     VStack(alignment: .trailing, spacing: 6) {
                         SkeletonShimmerPill(width: 64, height: 11, isDarkSurface: false)
                         SkeletonShimmerPill(width: 64, height: 11, isDarkSurface: false)
                     }
-                } else {
+                } else if let node {
                     VStack(alignment: .trailing, spacing: 4) {
                         Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
                             .font(.caption.weight(.semibold).monospacedDigit())
@@ -704,7 +697,7 @@ private struct GlassWidgetNodeCardView: View {
 // MARK: - 4. Segmented Plan & Expiry Card Style
 
 private struct SegmentedNodeCardView: View {
-    let node: ServerNode
+    let node: ServerNode?
     let appearance: AppearanceSettings
     let connectionState: ConnectionState
     let isSkeleton: Bool
@@ -712,43 +705,50 @@ private struct SegmentedNodeCardView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(node.name)
-                        .font(.headline.weight(.bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    HStack(spacing: 6) {
-                        if node.billing.price > 0 {
-                            Text(String(format: "%.2f %@", node.billing.price, node.billing.currency))
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        if let days = node.billing.remainingDays() {
-                            Text(days >= 0 ? "剩余 \(days) 天" : "已过期 \(-days) 天")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(days <= 7 ? .orange : Color(hex: "#16A34A"))
-                                .lineLimit(1)
-                                .fixedSize()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background((days <= 7 ? Color.orange : Color.green).opacity(0.12), in: Capsule())
+                if let node {
+                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(node.name)
+                            .font(.headline.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        HStack(spacing: 6) {
+                            if node.billing.price > 0 {
+                                Text(String(format: "%.2f %@", node.billing.price, node.billing.currency))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            if let days = node.billing.remainingDays() {
+                                Text(days >= 0 ? "剩余 \(days) 天" : "已过期 \(-days) 天")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(days <= 7 ? .orange : Color(hex: "#16A34A"))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background((days <= 7 ? Color.orange : Color.green).opacity(0.12), in: Capsule())
+                            }
                         }
                     }
+                    Spacer(minLength: 6)
+                    OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
+                } else {
+                    SkeletonShimmerPill(width: 28, height: 20, isDarkSurface: false)
+                    SkeletonShimmerPill(width: 110, height: 16, isDarkSurface: false)
+                    Spacer(minLength: 6)
+                    SkeletonShimmerPill(width: 48, height: 22, isDarkSurface: false)
                 }
-                Spacer(minLength: 6)
-                OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
             }
             .padding(14)
 
             Divider().opacity(0.4)
 
             HStack(spacing: 12) {
-                PosterMetricBar(icon: "cpu", title: "CPU", valueText: String(format: "%.1f%%", node.metrics.cpuPercent), progress: node.metrics.cpuPercent / 100.0, tint: Color(hex: "#3B82F6"), isSkeleton: isSkeleton)
-                PosterMetricBar(icon: "square.stack.3d.up", title: "内存", valueText: String(format: "%.0f%%", node.metrics.ramPercent), progress: node.metrics.ramPercent / 100.0, tint: .purple, isSkeleton: isSkeleton)
-                PosterMetricBar(icon: "internaldrive", title: "磁盘", valueText: String(format: "%.0f%%", node.metrics.diskPercent), progress: node.metrics.diskPercent / 100.0, tint: Color(hex: "#10B981"), isSkeleton: isSkeleton)
+                PosterMetricBar(icon: "cpu", title: "CPU", valueText: String(format: "%.1f%%", node?.metrics.cpuPercent ?? 0), progress: (node?.metrics.cpuPercent ?? 0) / 100.0, tint: Color(hex: "#3B82F6"), isSkeleton: isSkeleton || node == nil)
+                PosterMetricBar(icon: "square.stack.3d.up", title: "内存", valueText: String(format: "%.0f%%", node?.metrics.ramPercent ?? 0), progress: (node?.metrics.ramPercent ?? 0) / 100.0, tint: .purple, isSkeleton: isSkeleton || node == nil)
+                PosterMetricBar(icon: "internaldrive", title: "磁盘", valueText: String(format: "%.0f%%", node?.metrics.diskPercent ?? 0), progress: (node?.metrics.diskPercent ?? 0) / 100.0, tint: Color(hex: "#10B981"), isSkeleton: isSkeleton || node == nil)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -756,10 +756,10 @@ private struct SegmentedNodeCardView: View {
             Divider().opacity(0.4)
 
             HStack(spacing: 6) {
-                if isSkeleton {
+                if isSkeleton || node == nil {
                     SkeletonShimmerPill(width: 110, height: 12, isDarkSurface: false)
                     Spacer()
-                } else {
+                } else if let node {
                     Text("↓ \(Formatters.speed(node.metrics.netDownBps))  ↑ \(Formatters.speed(node.metrics.netUpBps))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)

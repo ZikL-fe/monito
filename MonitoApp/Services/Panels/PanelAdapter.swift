@@ -91,6 +91,7 @@ public protocol PanelAdapter: Sendable {
     func fetchVnStat(node: ServerNode, secrets: PanelSecrets?) async throws -> VnStatSummary
     func executeCommand(node: ServerNode, command: String, secrets: PanelSecrets?) async throws -> String
 
+    func fetchNodeConfig(node: ServerNode, secrets: PanelSecrets?) async throws -> BillingAndPlanConfig
     func updateNodeConfig(node: ServerNode, billing: BillingAndPlanConfig, secrets: PanelSecrets?) async throws
     func createTerminalSession(node: ServerNode, reattachID: String?, secrets: PanelSecrets?) async throws -> TerminalTransportSession
 }
@@ -212,6 +213,10 @@ public extension PanelAdapter {
 
     func executeCommand(node: ServerNode, command: String, secrets: PanelSecrets?) async throws -> String {
         throw PanelAdapterError.unsupportedOperation("\(panel.type.displayName) 暂不支持远程命令执行")
+    }
+
+    func fetchNodeConfig(node: ServerNode, secrets: PanelSecrets?) async throws -> BillingAndPlanConfig {
+        node.billing
     }
 
     func updateNodeConfig(node: ServerNode, billing: BillingAndPlanConfig, secrets: PanelSecrets?) async throws {

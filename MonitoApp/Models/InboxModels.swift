@@ -87,6 +87,7 @@ public struct WebDAVSyncTarget: Identifiable, Codable, Hashable, Sendable {
 }
 
 public struct AppearanceSettings: Codable, Hashable, Sendable {
+    public var settingsVersion: Int = 2
     public var themeMode: AppThemeMode = .system
     public var cardStyle: CardStyle = .gradient
     public var flagStyle: FlagStyle = .square
@@ -132,6 +133,7 @@ public struct AppearanceSettings: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case settingsVersion
         case themeMode
         case cardStyle
         case flagStyle
@@ -161,9 +163,21 @@ public struct AppearanceSettings: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedVersion = try c.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 1
+        settingsVersion = max(2, decodedVersion)
         themeMode = try c.decodeIfPresent(AppThemeMode.self, forKey: .themeMode) ?? .system
-        cardStyle = try c.decodeIfPresent(CardStyle.self, forKey: .cardStyle) ?? .gradient
-        flagStyle = try c.decodeIfPresent(FlagStyle.self, forKey: .flagStyle) ?? .square
+        var resolvedCardStyle = try c.decodeIfPresent(CardStyle.self, forKey: .cardStyle) ?? .gradient
+        var resolvedFlagStyle = try c.decodeIfPresent(FlagStyle.self, forKey: .flagStyle) ?? .square
+        if decodedVersion < 2 {
+            if resolvedCardStyle == .full {
+                resolvedCardStyle = .gradient
+            }
+            if resolvedFlagStyle == .circle {
+                resolvedFlagStyle = .square
+            }
+        }
+        cardStyle = resolvedCardStyle
+        flagStyle = resolvedFlagStyle
         showAggregatedTraffic = try c.decodeIfPresent(Bool.self, forKey: .showAggregatedTraffic) ?? true
         showCPUTemperature = try c.decodeIfPresent(Bool.self, forKey: .showCPUTemperature) ?? true
         showPingAndLoss = try c.decodeIfPresent(Bool.self, forKey: .showPingAndLoss) ?? true

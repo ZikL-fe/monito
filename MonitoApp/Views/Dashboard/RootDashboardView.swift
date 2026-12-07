@@ -31,6 +31,7 @@ struct RootDashboardView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.container, edges: .bottom)
 
                 // Floating suspended terminal pill (positioned above bottom tab capsule)
                 if activeTab == .nodes && !appState.terminalSessions.isEmpty {
@@ -424,7 +425,7 @@ struct RootDashboardView: View {
 
         return LazyVGrid(columns: columns, spacing: 13) {
             ForEach(0..<4, id: \.self) { idx in
-                GradientSkeletonPlaceholderCard(index: idx, flagStyle: appState.appearance.flagStyle)
+                SkeletonNodeCardRouterView(index: idx, appearance: appState.appearance)
             }
         }
     }
@@ -450,66 +451,27 @@ struct RootDashboardView: View {
         .monitoCard(cornerRadius: 22)
     }
 
-    // MARK: - Bottom Floating 2-Tab Glass Capsule (IMG_0145, IMG_0147)
+    // MARK: - Bottom Floating 2-Tab Liquid Glass Capsule (IMG_0145, IMG_0147)
 
     private var bottomTabCapsule: some View {
-        HStack(spacing: 4) {
-            tabPillButton(
-                tab: .nodes,
-                title: "节点",
-                systemImage: "list.bullet.rectangle.portrait",
-                activeImage: "list.bullet.rectangle.portrait.fill"
-            )
-            tabPillButton(
-                tab: .settings,
-                title: "设置",
-                systemImage: "gearshape",
-                activeImage: "gearshape.fill"
-            )
-        }
-        .padding(5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.16 : 0.65), lineWidth: 0.9)
+        MonitoFloatingTabBar(
+            items: [
+                MonitoFloatingTabItem(
+                    id: DashboardRootTab.nodes,
+                    title: "节点",
+                    systemImage: "list.bullet.rectangle.portrait",
+                    activeImage: "list.bullet.rectangle.portrait.fill"
+                ),
+                MonitoFloatingTabItem(
+                    id: DashboardRootTab.settings,
+                    title: "设置",
+                    systemImage: "gearshape",
+                    activeImage: "gearshape.fill"
+                )
+            ],
+            selection: $activeTab,
+            compact: false
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 16, x: 0, y: 6)
-    }
-
-    private func tabPillButton(
-        tab: DashboardRootTab,
-        title: String,
-        systemImage: String,
-        activeImage: String
-    ) -> some View {
-        let isActive = activeTab == tab
-        return Button {
-            withAnimation(.snappy(duration: 0.22)) {
-                activeTab = tab
-            }
-        } label: {
-            VStack(spacing: 2.5) {
-                Image(systemName: isActive ? activeImage : systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .foregroundStyle(isActive ? Color(hex: "#2563EB") : Color.primary.opacity(0.62))
-            .padding(.horizontal, 24)
-            .padding(.vertical, 7)
-            .background {
-                if isActive {
-                    Capsule()
-                        .fill(colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.82))
-                        .shadow(color: Color.black.opacity(0.05), radius: 3, x: 0, y: 1)
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
     }
 
     private var floatingTerminalPill: some View {

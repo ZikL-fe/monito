@@ -441,15 +441,23 @@ final class MonitoTests: XCTestCase {
         XCTAssertEqual(defaults.expiryReminderTimeMinutes, 540)
         XCTAssertTrue(defaults.enableTrafficStatsCard)
 
-        // Legacy payload missing newly added keys must decode cleanly with safe defaults
-        let legacyJSON = #"{"themeMode":"dark","cardStyle":"full","requestTimeoutSeconds":250}"#
+        // Legacy payload missing settingsVersion (< 2) migrates .full -> .gradient and .circle -> .square
+        let legacyJSON = #"{"themeMode":"dark","cardStyle":"full","flagStyle":"circle","requestTimeoutSeconds":250}"#
         let decodedLegacy = try JSONDecoder().decode(AppearanceSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.settingsVersion, 2)
         XCTAssertEqual(decodedLegacy.themeMode, .dark)
-        XCTAssertEqual(decodedLegacy.cardStyle, .full)
+        XCTAssertEqual(decodedLegacy.cardStyle, .gradient)
         XCTAssertEqual(decodedLegacy.flagStyle, .square)
         XCTAssertEqual(decodedLegacy.requestTimeoutSeconds, 120)
         XCTAssertEqual(decodedLegacy.customHeaders, [])
         XCTAssertEqual(decodedLegacy.pingDisplayMode, .swipe)
+
+        // Explicit v2 payload preserves user choices (.full / .circle)
+        let v2JSON = #"{"settingsVersion":2,"cardStyle":"full","flagStyle":"circle"}"#
+        let decodedV2 = try JSONDecoder().decode(AppearanceSettings.self, from: Data(v2JSON.utf8))
+        XCTAssertEqual(decodedV2.settingsVersion, 2)
+        XCTAssertEqual(decodedV2.cardStyle, .full)
+        XCTAssertEqual(decodedV2.flagStyle, .circle)
 
         // Full round-trip encoding/decoding
         var configured = AppearanceSettings()
@@ -474,6 +482,91 @@ final class MonitoTests: XCTestCase {
         XCTAssertEqual(decodedPanel.name, "Komari")
         XCTAssertEqual(decodedPanel.customHeaders, [])
         XCTAssertTrue(decodedPanel.isEnabled)
+    }
+
+    func testKomariConfigParseAndEditPayloadPreservation() throws {
+        let serverRecord: [String: Any] = [
+            "uuid": "node-1",
+            "name": "Tokyo-Authoritative",
+            "group": "JP-Prod",
+            "weight": 42,
+            "hidden": true,
+            "tags": "CN2;BGP",
+            "price": 12.5,
+            "billing_cycle": 30,
+            "auto_renewal": true,
+            "currency": "¥",
+            "traffic_limit": Int64(1_073_741_824_000),
+            "traffic_limit_type": "sum",
+            "expired_at": "2027-01-15T00:00:00Z",
+            "created_at": "2026-01-15T00:00:00Z",
+            "remark": "private-admin-note",
+            "public_remark": #"{"bandwidth":"1Gbps","route":"IIJ,Softbank","ipv4":true,"ipv6":false,"customKey":"keepMe"}"#
+        ]
+
+        let parsed = KomariAdapter.parseBillingConfig(from: serverRecord)
+        XCTAssertEqual(parsed.extraTags, ["CN2", "BGP"])
+        XCTAssertEqual(parsed.price, 12.5, accuracy: 0.001)
+        XCTAssertEqual(parsed.billingCycleDays, 30)
+        XCTAssertTrue(parsed.autoRenewal)
+        XCTAssertEqual(parsed.currency, "¥")
+        XCTAssertEqual(parsed.trafficLimitBytes, 1_073_741_824_000)
+        XCTAssertEqual(parsed.trafficLimitType, .sum)
+        XCTAssertEqual(parsed.bandwidth, "1Gbps")
+        XCTAssertEqual(parsed.networkRoutes, ["IIJ", "Softbank"])
+        XCTAssertTrue(parsed.hasPublicIPv4)
+        XCTAssertFalse(parsed.hasPublicIPv6)
+        XCTAssertEqual(parsed.adminRemark, "private-admin-note")
+        XCTAssertNotNil(parsed.expiredAt)
+        XCTAssertTrue(parsed.publicRemarkRaw.contains("customKey"))
+
+        // Plain-text public_remark must also survive untouched
+        let plainTextRecord: [String: Any] = [
+            "uuid": "node-2",
+            "public_remark": "My plain text note",
+            "traffic_limit": Int64(536_870_912_000),
+            "currency": ""
+        ]
+        let parsedPlain = KomariAdapter.parseBillingConfig(from: plainTextRecord)
+        XCTAssertEqual(parsedPlain.publicRemarkRaw, "My plain text note")
+        XCTAssertEqual(parsedPlain.currency, "$")
+
+        // When client builds edit payload with existingServerClient, authoritative name/group/weight/hidden/remark must be preserved
+        let node = MonitoTests.makeNode(panelID: UUID(), name: "Stale-Local-Name")
+        var editedBilling = parsed
+        editedBilling.adminRemark = "" // simulate client that did not edit/load adminRemark
+        editedBilling.price = 19.9
+        editedBilling.trafficLimitBytes = 2_147_483_648_000
+
+        let payload = KomariAdapter.buildKomariEditPayload(
+            node: node,
+            billing: editedBilling,
+            existingServerClient: serverRecord
+        )
+        XCTAssertEqual(payload["uuid"] as? String, "node-1")
+        XCTAssertEqual(payload["name"] as? String, "Tokyo-Authoritative")
+        XCTAssertEqual(payload["group"] as? String, "JP-Prod")
+        XCTAssertEqual(payload["weight"] as? Int, 42)
+        XCTAssertEqual(payload["hidden"] as? Bool, true)
+        XCTAssertEqual(payload["remark"] as? String, "private-admin-note")
+        XCTAssertEqual(payload["tags"] as? String, "CN2;BGP")
+        XCTAssertEqual(payload["price"] as? Double, 19.9)
+        XCTAssertEqual(payload["billing_cycle"] as? Int, 30)
+        XCTAssertEqual(payload["auto_renewal"] as? Bool, true)
+        XCTAssertEqual(payload["currency"] as? String, "¥")
+        XCTAssertEqual(payload["traffic_limit"] as? Int64, 2_147_483_648_000)
+        XCTAssertEqual(payload["traffic_limit_type"] as? String, "sum")
+        XCTAssertEqual(payload["expired_at"] as? String, "2027-01-15T00:00:00Z")
+
+        // Nil expiry emits NSNull() so server clears expired_at cleanly
+        var clearedExpiry = editedBilling
+        clearedExpiry.expiredAt = nil
+        let clearedPayload = KomariAdapter.buildKomariEditPayload(
+            node: node,
+            billing: clearedExpiry,
+            existingServerClient: serverRecord
+        )
+        XCTAssertTrue(clearedPayload["expired_at"] is NSNull)
     }
 
     func testPanelAdapterStreamReauthAndReconnectRecovery() async {
