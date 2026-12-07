@@ -160,12 +160,17 @@ struct NodeDetailContainerView: View {
 
             Spacer(minLength: 8)
 
-            Text(node.name)
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .minimumScaleFactor(0.8)
+            HStack(spacing: 7) {
+                if selectedTab != .overview {
+                    RealFlagIconView(region: node.region, style: appState.appearance.flagStyle, size: 18)
+                }
+                Text(node.name)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .minimumScaleFactor(0.8)
+            }
 
             Spacer(minLength: 8)
 
