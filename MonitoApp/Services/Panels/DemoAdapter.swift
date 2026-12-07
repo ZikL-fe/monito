@@ -156,17 +156,26 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
 
     static func makeSampleNodes(panel: PanelConfig) -> [ServerNode] {
         let now = Date()
-        let cpuPoints = (0..<24).map { idx in
-            MetricSample(timestamp: now.addingTimeInterval(Double((idx - 24) * 5)), value: [6.2, 8.1, 14.3, 9.4, 7.5, 11.2, 18.0, 9.4][idx % 8])
+        let cpuSchedule: [Double] = [6.2, 8.1, 14.3, 9.4, 7.5, 11.2, 18.0, 9.4]
+        let netRxSchedule: [Double] = [12_000, 48_000, 146_000, 586_000, 32_000, 12_000]
+        let netTxSchedule: [Double] = [39_000, 82_000, 293_000, 439_000, 64_000, 39_000]
+        let cpuPoints: [MetricSample] = (0..<24).map { (idx: Int) -> MetricSample in
+            let ts = now.addingTimeInterval(Double((idx - 24) * 5))
+            return MetricSample(timestamp: ts, value: cpuSchedule[idx % 8])
         }
-        let ramPoints = (0..<24).map { idx in
-            MetricSample(timestamp: now.addingTimeInterval(Double((idx - 24) * 5)), value: 68.5 + Double(idx % 3) * 0.3, secondaryValue: 18.5)
+        let ramPoints: [MetricSample] = (0..<24).map { (idx: Int) -> MetricSample in
+            let ts = now.addingTimeInterval(Double((idx - 24) * 5))
+            return MetricSample(timestamp: ts, value: 68.5 + Double(idx % 3) * 0.3, secondaryValue: 18.5)
         }
-        let netPoints = (0..<24).map { idx in
-            MetricSample(timestamp: now.addingTimeInterval(Double((idx - 24) * 5)), value: Double([12_000, 48_000, 146_000, 586_000, 32_000, 12_000][idx % 6]), secondaryValue: Double([39_000, 82_000, 293_000, 439_000, 64_000, 39_000][idx % 6]))
+        let netPoints: [MetricSample] = (0..<24).map { (idx: Int) -> MetricSample in
+            let ts = now.addingTimeInterval(Double((idx - 24) * 5))
+            return MetricSample(timestamp: ts, value: netRxSchedule[idx % 6], secondaryValue: netTxSchedule[idx % 6])
         }
-        let connPoints = (0..<24).map { idx in
-            MetricSample(timestamp: now.addingTimeInterval(Double((idx - 24) * 5)), value: Double(830 + (idx % 7)), secondaryValue: Double(14 + (idx % 3)), tertiaryValue: 211)
+        let connPoints: [MetricSample] = (0..<24).map { (idx: Int) -> MetricSample in
+            let ts = now.addingTimeInterval(Double((idx - 24) * 5))
+            let tcp = Double(830 + (idx % 7))
+            let udp = Double(14 + (idx % 3))
+            return MetricSample(timestamp: ts, value: tcp, secondaryValue: udp, tertiaryValue: 211)
         }
         let pingHistory = (0..<20).map { idx in
             PingPoint(time: now.addingTimeInterval(Double((idx - 20) * 60)), latencyMs: 142 + (idx % 5) * 4)
