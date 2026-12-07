@@ -125,7 +125,7 @@ public final class AppState: ObservableObject {
     private struct AdapterCacheKey: Equatable {
         let type: PanelType
         let baseURL: String
-        let authMode: PanelAuthMode
+        let authMode: AuthMode
         let username: String
         let allowInsecureTLS: Bool
         let tempShareToken: String
