@@ -91,8 +91,10 @@ public protocol PanelAdapter: Sendable {
     func fetchVnStat(node: ServerNode, secrets: PanelSecrets?) async throws -> VnStatSummary
     func executeCommand(node: ServerNode, command: String, secrets: PanelSecrets?) async throws -> String
 
+    var supportsServerOrdering: Bool { get }
     func fetchNodeConfig(node: ServerNode, secrets: PanelSecrets?) async throws -> BillingAndPlanConfig
     func updateNodeConfig(node: ServerNode, billing: BillingAndPlanConfig, secrets: PanelSecrets?) async throws
+    func updateNodeOrder(weightsByRemoteID: [String: Int], secrets: PanelSecrets?) async throws
     func createTerminalSession(node: ServerNode, reattachID: String?, secrets: PanelSecrets?) async throws -> TerminalTransportSession
 }
 
@@ -215,12 +217,18 @@ public extension PanelAdapter {
         throw PanelAdapterError.unsupportedOperation("\(panel.type.displayName) 暂不支持远程命令执行")
     }
 
+    var supportsServerOrdering: Bool { false }
+
     func fetchNodeConfig(node: ServerNode, secrets: PanelSecrets?) async throws -> BillingAndPlanConfig {
         node.billing
     }
 
     func updateNodeConfig(node: ServerNode, billing: BillingAndPlanConfig, secrets: PanelSecrets?) async throws {
         throw PanelAdapterError.unsupportedOperation("\(panel.type.displayName) 暂不支持修改远程节点配置")
+    }
+
+    func updateNodeOrder(weightsByRemoteID: [String: Int], secrets: PanelSecrets?) async throws {
+        throw PanelAdapterError.unsupportedOperation("\(panel.type.displayName) 暂不支持同步服务器排序")
     }
 
     func createTerminalSession(node: ServerNode, reattachID: String?, secrets: PanelSecrets?) async throws -> TerminalTransportSession {

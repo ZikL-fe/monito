@@ -351,3 +351,28 @@ public struct NodeCapabilities: Hashable, Codable, Sendable {
         supportsPowerControl: false
     )
 }
+
+public enum NodeOrderHelper {
+    /// Builds a deterministic Komari-compatible weight map (`uuid -> 0, 1, 2, ...`) ascending.
+    public static func sequentialWeights(forRemoteIDs remoteIDs: [String]) -> [String: Int] {
+        var weights: [String: Int] = [:]
+        var nextWeight = 0
+        for rawID in remoteIDs {
+            let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, weights[trimmed] == nil else { continue }
+            weights[trimmed] = nextWeight
+            nextWeight += 1
+        }
+        return weights
+    }
+
+    /// Sorts nodes ascending by weight (matching Komari's `a.weight - b.weight`), with name and ID tie-breakers.
+    public static func sortByWeight(_ nodes: [ServerNode]) -> [ServerNode] {
+        nodes.sorted { lhs, rhs in
+            if lhs.weight != rhs.weight { return lhs.weight < rhs.weight }
+            let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+    }
+}
