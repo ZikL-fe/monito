@@ -41,6 +41,8 @@ struct NodeConfigView: View {
                     } label: {
                         Text(isSaving ? "保存中..." : "保存")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .monitoPillGlass()
@@ -58,16 +60,18 @@ struct NodeConfigView: View {
                 }
 
                 // Public Remark Mode Selector (Poster 5)
-                HStack {
+                HStack(spacing: 8) {
                     Text("公开备注")
                         .font(.subheadline.weight(.semibold))
-                    Spacer()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
                     Picker("公开备注模式", selection: $remarkMode) {
                         Text("自定义字段").tag(RemarkMode.customFields)
                         Text("原始文本").tag(RemarkMode.rawText)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 190)
                 }
                 .padding(16)
                 .monitoCard(cornerRadius: 20, isGlass: appState.appearance.enableLiquidGlass)
@@ -107,22 +111,28 @@ struct NodeConfigView: View {
                         }
                     }
 
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("结束时间操作")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Spacer()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 4)
                         Button("不过期") {
                             hasExpiry = false
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize()
                         Button("清除日期") {
                             hasExpiry = true
                             expiredAt = Date().addingTimeInterval(86_400 * 30)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize()
                     }
 
                     Divider()
@@ -133,7 +143,10 @@ struct NodeConfigView: View {
                     Divider()
 
                     HStack {
-                        Text("周期").font(.subheadline)
+                        Text("周期")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Spacer()
                         Picker("周期", selection: $billingCycleDays) {
                             Text("天").tag(1)
@@ -146,21 +159,30 @@ struct NodeConfigView: View {
 
                     Divider()
 
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("金额快捷")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Spacer()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 4)
                         Button("免费") { priceText = "0" }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .lineLimit(1)
+                            .fixedSize()
                         Button("按量付费") { priceText = "-1" }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
 
                     HStack {
-                        Text("金额").font(.subheadline)
+                        Text("金额")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Spacer()
                         TextField("0.00", text: $priceText)
                             .keyboardType(.decimalPad)
@@ -189,7 +211,10 @@ struct NodeConfigView: View {
                     configTextField("流量配额 (GB)", placeholder: "如 1000", text: $trafficQuotaText)
                     Divider()
                     HStack {
-                        Text("流量类型").font(.subheadline)
+                        Text("流量类型")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Spacer()
                         Picker("流量类型", selection: $trafficLimitType) {
                             ForEach(TrafficLimitType.allCases) { t in
@@ -218,9 +243,12 @@ struct NodeConfigView: View {
     }
 
     private func configTextField(_ title: String, placeholder: String, text: Binding<String>) -> some View {
-        HStack {
-            Text(title).font(.subheadline)
-            Spacer()
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.subheadline)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 6)
             TextField(placeholder, text: text)
                 .multilineTextAlignment(.trailing)
                 .foregroundStyle(.secondary)

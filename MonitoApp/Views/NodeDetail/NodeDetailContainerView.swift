@@ -33,10 +33,18 @@ struct NodeDetailContainerView: View {
 
     let initialNode: ServerNode
     @State private var selectedTab: NodeDetailTab = .overview
-    @State private var detailedNode: ServerNode?
+    @State private var detailSupplement: ServerNode?
+    @State private var isLoadingDetail: Bool = false
+
+    private var liveNode: ServerNode {
+        appState.latestNode(for: initialNode)
+    }
 
     private var node: ServerNode {
-        detailedNode ?? appState.latestNode(for: initialNode)
+        if let found = appState.nodesByPanel[initialNode.panelId]?.first(where: { $0.id == initialNode.id }) {
+            return found
+        }
+        return detailSupplement ?? liveNode
     }
 
     var body: some View {
@@ -46,7 +54,7 @@ struct NodeDetailContainerView: View {
 
             VStack(spacing: 0) {
                 // Floating top header (< Back + Centered Pill)
-                HStack {
+                HStack(spacing: 12) {
                     Button {
                         dismiss()
                     } label: {
@@ -55,16 +63,20 @@ struct NodeDetailContainerView: View {
                             .frame(width: 40, height: 40)
                             .monitoPillGlass()
                     }
+                    .fixedSize()
 
-                    Spacer()
+                    Spacer(minLength: 8)
 
                     Text(node.name)
                         .font(.headline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .minimumScaleFactor(0.85)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 9)
                         .monitoPillGlass()
 
-                    Spacer()
+                    Spacer(minLength: 8)
 
                     Color.clear.frame(width: 40, height: 40)
                 }
@@ -76,7 +88,13 @@ struct NodeDetailContainerView: View {
                 Group {
                     switch selectedTab {
                     case .overview:
-                        NodeOverviewView(node: node)
+                        NodeOverviewView(
+                            node: node,
+                            isLoadingDetail: isLoadingDetail,
+                            onRefresh: {
+                                await refreshAllDetail()
+                            }
+                        )
                     case .files:
                         RemoteFilesView(node: node)
                     case .terminal:
@@ -94,8 +112,13 @@ struct NodeDetailContainerView: View {
         }
         .navigationBarBackButtonHidden(true)
         .navigationBarHidden(true)
-        .task {
-            await loadDetail()
+        .task(id: initialNode.id) {
+            await loadDetail(showLoading: node.pingTasks.isEmpty)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if Task.isCancelled { break }
+                await loadDetail(showLoading: false)
+            }
         }
     }
 
@@ -109,10 +132,12 @@ struct NodeDetailContainerView: View {
                     }
                 } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: isSelected ? tab.icon : tab.icon)
+                        Image(systemName: tab.icon)
                             .font(.system(size: 18, weight: isSelected ? .semibold : .regular))
                         Text(tab.title)
                             .font(.caption2.weight(isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(isSelected ? Color.blue : Color.primary.opacity(0.72))
                     .frame(width: 68, height: 48)
@@ -126,12 +151,23 @@ struct NodeDetailContainerView: View {
         .monitoPillGlass()
     }
 
-    private func loadDetail() async {
+    private func refreshAllDetail() async {
+        if let panel = appState.panels.first(where: { $0.id == initialNode.panelId }) {
+            await appState.refreshPanel(panel)
+        }
+        await loadDetail(showLoading: false)
+    }
+
+    private func loadDetail(showLoading: Bool) async {
         guard let panel = appState.panels.first(where: { $0.id == initialNode.panelId }) else { return }
+        if showLoading { isLoadingDetail = true }
+        defer { if showLoading { isLoadingDetail = false } }
+
         let adapter = PanelAdapterFactory.makeAdapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
-        if let fetched = try? await adapter.fetchNodeDetail(node: appState.latestNode(for: initialNode), secrets: secrets) {
-            detailedNode = fetched
+        if let fetched = try? await adapter.fetchNodeDetail(node: liveNode, secrets: secrets) {
+            detailSupplement = fetched
+            appState.applyDetailedNode(fetched)
         }
     }
 }

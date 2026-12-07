@@ -74,7 +74,7 @@ jobs:
             -clonedSourcePackagesDirPath .spm-cache
 
       - name: Run Unit Tests (iOS Simulator)
-        if: github.event_name == 'pull_request' || inputs.run_tests == true
+        if: github.event_name == 'pull_request' || inputs.run_tests == true || contains(github.event.head_commit.message, '[test]')
         run: |
           DEST_ID=$(xcodebuild -showdestinations -project Monito.xcodeproj -scheme Monito 2>/dev/null \
             | grep "platform:iOS Simulator" \

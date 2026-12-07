@@ -101,7 +101,9 @@ public struct OnlineStatusPill: View {
             Text(labelText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(pillColor)
+                .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(pillColor.opacity(0.12), in: Capsule())

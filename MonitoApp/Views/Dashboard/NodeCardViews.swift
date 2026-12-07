@@ -36,10 +36,13 @@ private struct FullNodeCardView: View {
                         Text(node.name)
                             .font(.headline.weight(.bold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         if let temp = node.metrics.temperatureCelsius, appearance.showCPUTemperature, temp > 0 {
                             Text(String(format: "%.0f°C", temp))
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.orange)
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.orange.opacity(0.12), in: Capsule())
@@ -54,10 +57,11 @@ private struct FullNodeCardView: View {
                             Text("· \(node.group)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
                 }
-                Spacer()
+                Spacer(minLength: 6)
                 OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
             }
 
@@ -87,24 +91,32 @@ private struct FullNodeCardView: View {
             }
 
             // Footer: Speeds + Latency + Uptime
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
                         .font(.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(Color(hex: "#3B82F6"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     Text("↑ \(Formatters.speed(node.metrics.netUpBps))")
                         .font(.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(Color(hex: "#10B981"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
-                Spacer()
-                if let ms = node.metrics.latencyMs, ms > 0 {
+                Spacer(minLength: 4)
+                if let ms = node.metrics.latencyMs, ms >= 0 {
                     Text("\(ms) ms")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(ms < 100 ? Color(hex: "#16A34A") : (ms < 220 ? .orange : .red))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 Text(Formatters.uptime(node.metrics.uptimeSeconds))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
         }
         .padding(16)
@@ -128,9 +140,14 @@ private struct PosterMetricBar: View {
                 Text(title)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 Spacer(minLength: 2)
                 Text(valueText)
                     .font(.caption2.weight(.bold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .layoutPriority(1)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -162,21 +179,29 @@ private struct CollapsedNodeCardView: View {
             Text(node.name)
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
-            Spacer()
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 4)
             Text(String(format: "C %.0f%%", node.metrics.cpuPercent))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(Color(hex: "#3B82F6"))
+                .lineLimit(1)
+                .fixedSize()
             Text(String(format: "M %.0f%%", node.metrics.ramPercent))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.orange)
+                .lineLimit(1)
+                .fixedSize()
             VStack(alignment: .trailing, spacing: 1) {
                 Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Text("↑ \(Formatters.speed(node.metrics.netUpBps))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -197,14 +222,18 @@ private struct GlassWidgetNodeCardView: View {
                 FlagBadge(region: node.region, style: appearance.flagStyle, size: 26)
                 Text(node.name)
                     .font(.headline.weight(.bold))
-                Spacer()
-                if let ms = node.metrics.latencyMs, ms > 0 {
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 6)
+                if let ms = node.metrics.latencyMs, ms >= 0 {
                     HStack(spacing: 4) {
                         Image(systemName: "antenna.radiowaves.left.and.right")
                         Text("\(ms)ms")
                     }
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color(hex: "#3B82F6"))
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color.blue.opacity(0.1), in: Capsule())
@@ -220,17 +249,23 @@ private struct GlassWidgetNodeCardView: View {
                 RingGaugeView(progress: node.metrics.diskPercent / 100.0, centerText: String(format: "%.0f%%", node.metrics.diskPercent), tint: Color(hex: "#10B981"), lineWidth: 5)
                     .frame(width: 44, height: 44)
 
-                Spacer()
+                Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 4) {
                     Text("↓ \(Formatters.speed(node.metrics.netDownBps))")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Color(hex: "#3B82F6"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     Text("↑ \(Formatters.speed(node.metrics.netUpBps))")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Color(hex: "#10B981"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     Text("总 \(Formatters.bytes(node.metrics.totalUpBytes + node.metrics.totalDownBytes))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
             }
         }
@@ -253,23 +288,29 @@ private struct SegmentedNodeCardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(node.name)
                         .font(.headline.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     HStack(spacing: 6) {
                         if node.billing.price > 0 {
                             Text(String(format: "%.2f %@", node.billing.price, node.billing.currency))
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
                         }
                         if let days = node.billing.remainingDays() {
                             Text(days >= 0 ? "剩余 \(days) 天" : "已过期 \(-days) 天")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(days <= 7 ? .orange : Color(hex: "#16A34A"))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background((days <= 7 ? Color.orange : Color.green).opacity(0.12), in: Capsule())
                         }
                     }
                 }
-                Spacer()
+                Spacer(minLength: 6)
                 OnlineStatusPill(isOnline: node.isOnline, isExpired: connectionState.isExpiredOrFailed)
             }
             .padding(14)
@@ -286,16 +327,28 @@ private struct SegmentedNodeCardView: View {
 
             Divider().opacity(0.4)
 
-            HStack {
+            HStack(spacing: 6) {
                 Text("↓ \(Formatters.speed(node.metrics.netDownBps))  ↑ \(Formatters.speed(node.metrics.netUpBps))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 4)
                 if node.billing.trafficLimitBytes > 0 {
-                    let used = max(node.metrics.totalUpBytes, node.metrics.totalDownBytes)
+                    let used: Int64 = {
+                        switch node.billing.trafficLimitType {
+                        case .max: return max(node.metrics.totalUpBytes, node.metrics.totalDownBytes)
+                        case .sum: return node.metrics.totalUpBytes + node.metrics.totalDownBytes
+                        case .min: return min(node.metrics.totalUpBytes, node.metrics.totalDownBytes)
+                        case .up: return node.metrics.totalUpBytes
+                        case .down: return node.metrics.totalDownBytes
+                        }
+                    }()
                     Text("流量 \(Formatters.bytes(used)) / \(Formatters.bytes(node.billing.trafficLimitBytes))")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                 }
             }
             .padding(.horizontal, 14)

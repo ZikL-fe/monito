@@ -132,6 +132,7 @@ struct RootDashboardView: View {
                         .frame(width: 38, height: 38)
                         .monitoPillGlass()
                 }
+                .fixedSize()
 
                 Button {
                     withAnimation(.snappy) {
@@ -144,6 +145,7 @@ struct RootDashboardView: View {
                         .frame(width: 38, height: 38)
                         .monitoPillGlass()
                 }
+                .fixedSize()
 
                 Menu {
                     Menu("排序方式") {
@@ -193,6 +195,7 @@ struct RootDashboardView: View {
                         }
                     }
                 }
+                .fixedSize()
             }
 
             if isShowingSearch {
@@ -239,18 +242,21 @@ struct RootDashboardView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(item.0.name) · \(item.1.badgeText)")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
                         if case .expired(let msg) = item.1 {
                             Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         } else if case .failed(let msg) = item.1 {
                             Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button("重连") {
                         appState.restartStream(for: item.0.id)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .lineLimit(1)
+                    .fixedSize()
                 }
                 .padding(12)
                 .monitoCard(cornerRadius: 16)
@@ -261,32 +267,42 @@ struct RootDashboardView: View {
     // MARK: - Aggregated Traffic Banner (v1.2.0)
 
     private var aggregatedTrafficBanner: some View {
-        HStack(spacing: 16) {
-            HStack(spacing: 6) {
-                Circle().fill(.blue).frame(width: 8, height: 8)
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Circle().fill(.blue).frame(width: 7, height: 7)
                 Text("总下载")
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text(Formatters.speed(appState.totalDownloadBps))
-                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            Divider().frame(height: 16)
-            HStack(spacing: 6) {
-                Circle().fill(.green).frame(width: 8, height: 8)
+            Divider().frame(height: 14)
+            HStack(spacing: 4) {
+                Circle().fill(.green).frame(width: 7, height: 7)
                 Text("总上传")
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text(Formatters.speed(appState.totalUploadBps))
-                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            Spacer()
+            Spacer(minLength: 4)
             let onlineCount = appState.allNodes.filter(\.isOnline).count
             Text("\(onlineCount)/\(appState.allNodes.count) 在线")
-                .font(.caption.weight(.medium))
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .monitoCard(cornerRadius: 16, isGlass: appState.appearance.enableLiquidGlass)
     }
 
@@ -302,6 +318,8 @@ struct RootDashboardView: View {
                     } label: {
                         Text(group)
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .background(isSelected ? Color.blue : Color(.secondarySystemGroupedBackground), in: Capsule())
@@ -365,6 +383,8 @@ struct RootDashboardView: View {
                     .foregroundStyle(.green)
                 Text("终端会话 (\(appState.terminalSessions.count))")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)

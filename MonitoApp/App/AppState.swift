@@ -181,6 +181,175 @@ public final class AppState: ObservableObject {
         nodesByPanel[node.panelId]?.first(where: { $0.id == node.id }) ?? node
     }
 
+    public func applyDetailedNode(_ detailed: ServerNode) {
+        guard var list = nodesByPanel[detailed.panelId],
+              let idx = list.firstIndex(where: { $0.id == detailed.id }) else {
+            return
+        }
+        var current = list[idx]
+        current.cpuHistory = Self.mergeSamples(historical: detailed.cpuHistory, live: current.cpuHistory, maxCount: 90)
+        current.ramHistory = Self.mergeSamples(historical: detailed.ramHistory, live: current.ramHistory, maxCount: 90)
+        current.netHistory = Self.mergeSamples(historical: detailed.netHistory, live: current.netHistory, maxCount: 90)
+        current.connHistory = Self.mergeSamples(historical: detailed.connHistory, live: current.connHistory, maxCount: 90)
+        if !detailed.pingTasks.isEmpty {
+            current.pingTasks = Self.mergePingTaskLists(existing: current.pingTasks, incoming: detailed.pingTasks, preferIncomingStats: true)
+        }
+        if let lat = detailed.metrics.latencyMs, lat >= 0 {
+            current.metrics.latencyMs = lat
+        } else if let first = current.pingTasks.first(where: { $0.latestMs >= 0 }) {
+            current.metrics.latencyMs = first.latestMs
+        }
+        list[idx] = current
+        nodesByPanel[detailed.panelId] = list
+        publishWidgetSnapshots()
+    }
+
+    public static func mergePingTaskLists(
+        existing: [PingTaskSummary],
+        incoming: [PingTaskSummary],
+        preferIncomingStats: Bool = false
+    ) -> [PingTaskSummary] {
+        guard !incoming.isEmpty else { return existing }
+        guard !existing.isEmpty else { return incoming }
+        var byID: [Int: PingTaskSummary] = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        for task in incoming {
+            if var prev = byID[task.id] {
+                if !task.name.isEmpty && !task.name.hasPrefix("Ping #") {
+                    prev.name = task.name
+                } else if prev.name.isEmpty {
+                    prev.name = task.name
+                }
+                if !task.type.isEmpty { prev.type = task.type }
+                if !task.target.isEmpty { prev.target = task.target }
+                if task.intervalSeconds > 0 { prev.intervalSeconds = task.intervalSeconds }
+                if task.latestMs >= 0 || (preferIncomingStats && prev.latestMs < 0) {
+                    prev.latestMs = task.latestMs
+                }
+                if task.avgMs > 0 || task.maxMs > 0 || prev.avgMs == 0 {
+                    prev.avgMs = task.avgMs
+                    prev.minMs = task.minMs
+                    prev.maxMs = task.maxMs
+                }
+                if let p50 = task.p50Ms { prev.p50Ms = p50 }
+                if let p99 = task.p99Ms { prev.p99Ms = p99 }
+                if task.lossPercent > 0 || task.latestMs >= 0 || preferIncomingStats {
+                    prev.lossPercent = task.lossPercent
+                }
+                if !task.history.isEmpty {
+                    prev.history = task.history
+                }
+                byID[task.id] = prev
+            } else {
+                byID[task.id] = task
+            }
+        }
+        return byID.values.sorted { lhs, rhs in
+            if (lhs.latestMs >= 0) != (rhs.latestMs >= 0) {
+                return lhs.latestMs >= 0
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    public static func mergeSamples(historical: [MetricSample], live: [MetricSample], maxCount: Int = 90) -> [MetricSample] {
+        guard !historical.isEmpty else { return Array(live.suffix(maxCount)) }
+        guard !live.isEmpty else { return Array(historical.suffix(maxCount)) }
+        var result = historical.sorted { $0.timestamp < $1.timestamp }
+        let sortedLive = live.sorted { $0.timestamp < $1.timestamp }
+
+        // If `live` has a subset/rolling window (e.g. WS ticks), append any newly added tail sample
+        // without dropping points if the server clock is ahead of device clock.
+        if let firstLive = sortedLive.first, let lastHist = result.last {
+            if firstLive.timestamp > lastHist.timestamp {
+                result.append(contentsOf: sortedLive)
+            } else {
+                let newer = sortedLive.filter { $0.timestamp > lastHist.timestamp.addingTimeInterval(0.5) }
+                if !newer.isEmpty {
+                    result.append(contentsOf: newer)
+                } else if let tail = sortedLive.last {
+                    let isDuplicate = abs(tail.value - lastHist.value) < 0.0001
+                        && tail.secondaryValue == lastHist.secondaryValue
+                        && tail.tertiaryValue == lastHist.tertiaryValue
+                        && abs(tail.timestamp.timeIntervalSince(lastHist.timestamp)) < 2.0
+                    if !isDuplicate {
+                        var adjusted = tail
+                        if adjusted.timestamp <= lastHist.timestamp {
+                            adjusted.timestamp = lastHist.timestamp.addingTimeInterval(2.5)
+                        }
+                        result.append(adjusted)
+                    }
+                }
+            }
+        }
+        return Array(result.suffix(maxCount))
+    }
+
+    private func mergeIncomingNodes(_ incoming: [ServerNode], into panelID: UUID) -> [ServerNode] {
+        let existingByID = Dictionary(uniqueKeysWithValues: (nodesByPanel[panelID] ?? []).map { ($0.id, $0) })
+        return incoming.map { newNode in
+            guard let prev = existingByID[newNode.id] else { return newNode }
+            var merged = newNode
+
+            // Preserve or grow metric histories when polling/refreshing replaces snapshots
+            if merged.cpuHistory.isEmpty {
+                var arr = prev.cpuHistory
+                let ts = merged.metrics.updatedAt
+                if arr.last?.timestamp != ts {
+                    arr.append(MetricSample(timestamp: ts, value: merged.metrics.cpuPercent))
+                }
+                merged.cpuHistory = Array(arr.suffix(90))
+            } else {
+                merged.cpuHistory = Self.mergeSamples(historical: prev.cpuHistory, live: merged.cpuHistory, maxCount: 90)
+            }
+
+            if merged.ramHistory.isEmpty {
+                var arr = prev.ramHistory
+                let ts = merged.metrics.updatedAt
+                if arr.last?.timestamp != ts {
+                    arr.append(MetricSample(timestamp: ts, value: merged.metrics.ramPercent, secondaryValue: merged.metrics.swapPercent))
+                }
+                merged.ramHistory = Array(arr.suffix(90))
+            } else {
+                merged.ramHistory = Self.mergeSamples(historical: prev.ramHistory, live: merged.ramHistory, maxCount: 90)
+            }
+
+            if merged.netHistory.isEmpty {
+                var arr = prev.netHistory
+                let ts = merged.metrics.updatedAt
+                if arr.last?.timestamp != ts {
+                    arr.append(MetricSample(timestamp: ts, value: Double(merged.metrics.netDownBps), secondaryValue: Double(merged.metrics.netUpBps)))
+                }
+                merged.netHistory = Array(arr.suffix(90))
+            } else {
+                merged.netHistory = Self.mergeSamples(historical: prev.netHistory, live: merged.netHistory, maxCount: 90)
+            }
+
+            if merged.connHistory.isEmpty {
+                var arr = prev.connHistory
+                let ts = merged.metrics.updatedAt
+                if arr.last?.timestamp != ts {
+                    arr.append(MetricSample(timestamp: ts, value: Double(merged.metrics.tcpConnections), secondaryValue: Double(merged.metrics.udpConnections), tertiaryValue: Double(merged.metrics.processCount)))
+                }
+                merged.connHistory = Array(arr.suffix(90))
+            } else {
+                merged.connHistory = Self.mergeSamples(historical: prev.connHistory, live: merged.connHistory, maxCount: 90)
+            }
+
+            // Preserve ping task history & latency if incoming snapshot lacks it
+            if merged.pingTasks.isEmpty && !prev.pingTasks.isEmpty {
+                merged.pingTasks = prev.pingTasks
+            } else if !merged.pingTasks.isEmpty && !prev.pingTasks.isEmpty {
+                merged.pingTasks = Self.mergePingTaskLists(existing: prev.pingTasks, incoming: merged.pingTasks)
+            }
+            if merged.metrics.latencyMs == nil {
+                merged.metrics.latencyMs = prev.metrics.latencyMs
+                    ?? merged.pingTasks.first(where: { $0.latestMs >= 0 })?.latestMs
+            }
+
+            return merged
+        }
+    }
+
     // MARK: - Panel Lifecycle & Shared Streams
 
     public func startAllStreams() {
@@ -208,7 +377,7 @@ public final class AppState: ObservableObject {
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             let nodes = try await adapter.fetchNodes(secrets: secrets)
-            nodesByPanel[panel.id] = nodes
+            nodesByPanel[panel.id] = mergeIncomingNodes(nodes, into: panel.id)
             connectionStates[panel.id] = .connected
             publishWidgetSnapshots()
         } catch let err as PanelAdapterError {
@@ -238,7 +407,7 @@ public final class AppState: ObservableObject {
                 onUpdate: { [weak self] nodes in
                     Task { @MainActor in
                         guard let self else { return }
-                        self.nodesByPanel[panel.id] = nodes
+                        self.nodesByPanel[panel.id] = self.mergeIncomingNodes(nodes, into: panel.id)
                         self.publishWidgetSnapshots()
                         if self.appearance.enableExpiryReminders {
                             Task {

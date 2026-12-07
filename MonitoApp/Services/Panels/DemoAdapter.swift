@@ -44,9 +44,12 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
                 nodes[idx].metrics.cpuPercent = max(1.5, min(92, nodes[idx].metrics.cpuPercent + Double.random(in: -2.8...3.1)))
                 nodes[idx].metrics.netDownBps = max(800, nodes[idx].metrics.netDownBps + Int64.random(in: -9000...12000))
                 nodes[idx].metrics.netUpBps = max(800, nodes[idx].metrics.netUpBps + Int64.random(in: -8000...10000))
+                nodes[idx].metrics.tcpConnections = max(10, nodes[idx].metrics.tcpConnections + Int.random(in: -6...6))
                 nodes[idx].metrics.updatedAt = now
                 nodes[idx].cpuHistory = Array((nodes[idx].cpuHistory + [MetricSample(timestamp: now, value: nodes[idx].metrics.cpuPercent)]).suffix(30))
+                nodes[idx].ramHistory = Array((nodes[idx].ramHistory + [MetricSample(timestamp: now, value: nodes[idx].metrics.ramPercent, secondaryValue: nodes[idx].metrics.swapPercent)]).suffix(30))
                 nodes[idx].netHistory = Array((nodes[idx].netHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.netDownBps), secondaryValue: Double(nodes[idx].metrics.netUpBps))]).suffix(30))
+                nodes[idx].connHistory = Array((nodes[idx].connHistory + [MetricSample(timestamp: now, value: Double(nodes[idx].metrics.tcpConnections), secondaryValue: Double(nodes[idx].metrics.udpConnections), tertiaryValue: Double(nodes[idx].metrics.processCount))]).suffix(30))
             }
             onUpdate(nodes)
         }
