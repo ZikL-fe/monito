@@ -5,6 +5,15 @@ import NIO
 import NIOFoundationCompat
 import NIOSSH
 
+public struct UntrustedHostKeyError: LocalizedError, Sendable {
+    public let host: String
+    public let port: Int
+
+    public var errorDescription: String? {
+        "未信任的 SSH 主机密钥 (\(host):\(port))"
+    }
+}
+
 public struct SSHHostKeyChallenge: Identifiable, Sendable {
     public let id = UUID()
     public let panelID: UUID
@@ -47,6 +56,24 @@ public final class HostKeyTrustCoordinator: @unchecked Sendable {
         cont?.resume(returning: accepted)
     }
 
+    private func getTrusted(for key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return trustedByKey[key]
+    }
+
+    private func setTrusted(_ fp: String, for key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        trustedByKey[key] = fp
+    }
+
+    private func storeContinuation(_ cont: CheckedContinuation<Bool, Never>, id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingContinuations[id] = cont
+    }
+
     func verify(panelID: UUID, host: String, port: Int, hostKey: NIOSSHPublicKey) async -> Bool {
         var buf = ByteBufferAllocator().buffer(capacity: 256)
         _ = hostKey.write(to: &buf)
@@ -54,9 +81,7 @@ public final class HostKeyTrustCoordinator: @unchecked Sendable {
         let digest = SHA256.hash(data: rawBytes)
         let fp = "SHA256:" + Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
 
-        lock.lock()
-        let existing = trustedByKey[panelID.uuidString]
-        lock.unlock()
+        let existing = getTrusted(for: panelID.uuidString)
 
         if let existing {
             if existing == fp {
@@ -74,9 +99,7 @@ public final class HostKeyTrustCoordinator: @unchecked Sendable {
         } else {
             // First connect (TOFU): prompt or auto-record if no UI handler attached
             if onChallenge == nil {
-                lock.lock()
-                trustedByKey[panelID.uuidString] = fp
-                lock.unlock()
+                setTrusted(fp, for: panelID.uuidString)
                 return true
             }
             return await promptUser(
@@ -107,9 +130,7 @@ public final class HostKeyTrustCoordinator: @unchecked Sendable {
             isChangedKey: isChanged
         )
         return await withCheckedContinuation { cont in
-            lock.lock()
-            pendingContinuations[challenge.id] = cont
-            lock.unlock()
+            storeContinuation(cont, id: challenge.id)
             if let handler = onChallenge {
                 Task { @MainActor in
                     handler(challenge)
@@ -143,7 +164,7 @@ private final class DynamicHostKeyValidator: NIOSSHClientServerAuthenticationDel
             if ok {
                 validationCompletePromise.succeed(())
             } else {
-                validationCompletePromise.fail(InvalidHostKey())
+                validationCompletePromise.fail(UntrustedHostKeyError(host: host, port: port))
             }
         }
     }

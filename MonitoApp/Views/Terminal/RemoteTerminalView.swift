@@ -245,9 +245,9 @@ final class TerminalViewControllerBridge {
     func toggleKeyboard() {
         guard let tv = terminalView else { return }
         if tv.isFirstResponder {
-            tv.resignFirstResponder()
+            _ = tv.resignFirstResponder()
         } else {
-            tv.becomeFirstResponder()
+            _ = tv.becomeFirstResponder()
         }
     }
 
@@ -283,7 +283,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             tv?.feed(byteArray: ArraySlice(data))
         }
         DispatchQueue.main.async {
-            tv.becomeFirstResponder()
+            _ = tv.becomeFirstResponder()
         }
         return tv
     }
@@ -309,8 +309,10 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-            bridge.currentCols = newCols
-            bridge.currentRows = newRows
+            Task { @MainActor in
+                bridge.currentCols = newCols
+                bridge.currentRows = newRows
+            }
             Task {
                 try? await session.transport.resize(cols: newCols, rows: newRows)
             }
