@@ -52,52 +52,57 @@ struct NodeDetailContainerView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            Color.monitoCanvasBackground
-                .ignoresSafeArea()
+        TabView(selection: $selectedTab) {
+            overviewTabContent
+                .background(Color.monitoCanvasBackground.ignoresSafeArea())
+                .tabItem {
+                    Label("概览", systemImage: "desktopcomputer")
+                }
+                .tag(NodeDetailTab.overview)
 
-            if selectedTab == .overview {
-                ZStack(alignment: .top) {
-                    NodeOverviewView(
-                        node: node,
-                        isLoadingDetail: isLoadingDetail,
-                        topInsetPadding: 54,
-                        onRefresh: {
-                            await refreshAllDetail()
-                        }
-                    )
+            VStack(spacing: 0) {
+                topHeaderBar
+                RemoteFilesView(node: node)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    topHeaderBar
-                        .background(
-                            LinearGradient(
-                                colors: [
-                                    Color.monitoCanvasBackground.opacity(0.95),
-                                    Color.monitoCanvasBackground.opacity(0.78),
-                                    Color.monitoCanvasBackground.opacity(0.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .ignoresSafeArea(edges: .top)
-                        )
-                }
-            } else {
-                VStack(spacing: 0) {
-                    topHeaderBar
-                    tabBody
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
             }
+            .background(Color.monitoCanvasBackground.ignoresSafeArea())
+            .tabItem {
+                Label("文件", systemImage: "folder")
+            }
+            .tag(NodeDetailTab.files)
 
-            // Bottom Floating 5-Tab Liquid Glass Capsule (IMG_0150 / IMG_0151)
-            MonitoFloatingTabBar(
-                items: Self.floatingTabItems,
-                selection: $selectedTab,
-                compact: true
-            )
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            VStack(spacing: 0) {
+                topHeaderBar
+                RemoteTerminalView(node: node)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Color.monitoCanvasBackground.ignoresSafeArea())
+            .tabItem {
+                Label("终端", systemImage: "rectangle.on.rectangle")
+            }
+            .tag(NodeDetailTab.terminal)
+
+            VStack(spacing: 0) {
+                topHeaderBar
+                DockerManagerView(node: node, isEmbeddedInTab: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Color.monitoCanvasBackground.ignoresSafeArea())
+            .tabItem {
+                Label("容器", systemImage: "cube")
+            }
+            .tag(NodeDetailTab.docker)
+
+            VStack(spacing: 0) {
+                topHeaderBar
+                NodeConfigView(node: node)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Color.monitoCanvasBackground.ignoresSafeArea())
+            .tabItem {
+                Label("配置", systemImage: "gearshape")
+            }
+            .tag(NodeDetailTab.config)
         }
         .navigationBarBackButtonHidden(true)
         .navigationBarHidden(true)
@@ -111,6 +116,34 @@ struct NodeDetailContainerView: View {
         }
     }
 
+    private var overviewTabContent: some View {
+        ZStack(alignment: .top) {
+            NodeOverviewView(
+                node: node,
+                isLoadingDetail: isLoadingDetail,
+                topInsetPadding: 54,
+                onRefresh: {
+                    await refreshAllDetail()
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            topHeaderBar
+                .background(
+                    LinearGradient(
+                        colors: [
+                            Color.monitoCanvasBackground.opacity(0.95),
+                            Color.monitoCanvasBackground.opacity(0.78),
+                            Color.monitoCanvasBackground.opacity(0.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .top)
+                )
+        }
+    }
+
     private var topHeaderBar: some View {
         HStack(spacing: 12) {
             Button {
@@ -120,7 +153,7 @@ struct NodeDetailContainerView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 40, height: 40)
-                    .monitoLiquidGlassCapsule()
+                    .monitoGlassCircle()
             }
             .buttonStyle(.plain)
             .fixedSize()
@@ -155,7 +188,7 @@ struct NodeDetailContainerView: View {
                         }
                     }
                     .frame(width: 40, height: 40)
-                    .monitoLiquidGlassCapsule()
+                    .monitoGlassCircle()
                 }
                 .buttonStyle(.plain)
                 .disabled(isRefreshing)
@@ -168,31 +201,6 @@ struct NodeDetailContainerView: View {
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 6)
-    }
-
-    @ViewBuilder
-    private var tabBody: some View {
-        switch selectedTab {
-        case .overview:
-            EmptyView()
-        case .files:
-            RemoteFilesView(node: node)
-        case .terminal:
-            RemoteTerminalView(node: node)
-        case .docker:
-            DockerManagerView(node: node, isEmbeddedInTab: true)
-        case .config:
-            NodeConfigView(node: node)
-        }
-    }
-
-    private static let floatingTabItems: [MonitoFloatingTabItem<NodeDetailTab>] = NodeDetailTab.allCases.map { tab in
-        MonitoFloatingTabItem(
-            id: tab,
-            title: tab.title,
-            systemImage: tab.icon,
-            activeImage: tab.icon
-        )
     }
 
     private func refreshAllDetail() async {

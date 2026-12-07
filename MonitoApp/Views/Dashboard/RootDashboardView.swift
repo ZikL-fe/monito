@@ -8,7 +8,6 @@ enum DashboardRootTab: Hashable {
 struct RootDashboardView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
 
     @State private var activeTab: DashboardRootTab = .nodes
     @State private var isShowingAddPanel = false
@@ -18,34 +17,27 @@ struct RootDashboardView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack(alignment: .bottom) {
-                Color.monitoCanvasBackground
-                    .ignoresSafeArea()
-
-                Group {
-                    switch activeTab {
-                    case .nodes:
-                        nodesTabContent
-                    case .settings:
-                        SettingsView(isEmbeddedInTab: true)
+            TabView(selection: $activeTab) {
+                nodesTabContent
+                    .background(Color.monitoCanvasBackground.ignoresSafeArea())
+                    .overlay(alignment: .bottomTrailing) {
+                        if !appState.terminalSessions.isEmpty {
+                            floatingTerminalPill
+                                .padding(.trailing, 18)
+                                .padding(.bottom, 16)
+                        }
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea(.container, edges: .bottom)
-
-                // Floating suspended terminal pill (positioned above bottom tab capsule)
-                if activeTab == .nodes && !appState.terminalSessions.isEmpty {
-                    HStack {
-                        Spacer()
-                        floatingTerminalPill
+                    .tabItem {
+                        Label("节点", systemImage: "server.rack")
                     }
-                    .padding(.trailing, 18)
-                    .padding(.bottom, 76)
-                }
+                    .tag(DashboardRootTab.nodes)
 
-                // Bottom floating 2-tab glass capsule: 节点 | 设置
-                bottomTabCapsule
-                    .padding(.bottom, 10)
+                SettingsView(isEmbeddedInTab: true)
+                    .background(Color.monitoCanvasBackground.ignoresSafeArea())
+                    .tabItem {
+                        Label("设置", systemImage: "gearshape")
+                    }
+                    .tag(DashboardRootTab.settings)
             }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $selectedNode) { node in
@@ -103,7 +95,7 @@ struct RootDashboardView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 96)
+            .padding(.bottom, 24)
         }
         .refreshable {
             await appState.refreshAllNow()
@@ -166,120 +158,104 @@ struct RootDashboardView: View {
 
             Spacer(minLength: 6)
 
-            // Circular + button
-            Button {
-                isShowingAddPanel = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .frame(width: 38, height: 38)
-                    .background(headerControlBackground, in: Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(headerControlBorder, lineWidth: 0.8)
-                    )
-                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 8, x: 0, y: 2)
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-
-            // Combined rounded pill [🔍 | ...]
-            HStack(spacing: 0) {
-                Button {
-                    withAnimation(.snappy) {
-                        isShowingSearch.toggle()
-                        if !isShowingSearch { appState.searchText = "" }
-                    }
-                } label: {
-                    Image(systemName: isShowingSearch ? "xmark" : "magnifyingglass")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(isShowingSearch ? Color.blue : Color.primary)
-                        .frame(width: 40, height: 38)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Rectangle()
-                    .fill(Color.primary.opacity(0.12))
-                    .frame(width: 1, height: 18)
-
-                Menu {
-                    Menu("排序方式") {
-                        ForEach(NodeSortOption.allCases) { opt in
-                            Button {
-                                appState.sortOption = opt
-                            } label: {
-                                Label(opt.title, systemImage: appState.sortOption == opt ? "checkmark" : "")
-                            }
-                        }
-                    }
-                    Menu("卡片外观") {
-                        ForEach(CardStyle.allCases) { style in
-                            Button {
-                                appState.appearance.cardStyle = style
-                                appState.saveToDisk()
-                            } label: {
-                                Label(style.title, systemImage: appState.appearance.cardStyle == style ? "checkmark" : "")
-                            }
-                        }
-                    }
-                    Divider()
+            MonitoGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    // Circular + button
                     Button {
-                        Task { await appState.refreshAllNow() }
+                        isShowingAddPanel = true
                     } label: {
-                        Label("立即刷新", systemImage: "arrow.clockwise")
-                    }
-                    Button {
-                        isShowingInbox = true
-                    } label: {
-                        Label(
-                            appState.unreadInboxCount > 0 ? "通知收件箱 (\(appState.unreadInboxCount))" : "通知收件箱",
-                            systemImage: "bell"
-                        )
-                    }
-                    Button {
-                        withAnimation(.snappy) {
-                            activeTab = .settings
-                        }
-                    } label: {
-                        Label("设置与同步", systemImage: "gearshape")
-                    }
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 15, weight: .medium))
+                        Image(systemName: "plus")
+                            .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(.primary)
-                            .frame(width: 40, height: 38)
-                            .contentShape(Rectangle())
-                        if appState.unreadInboxCount > 0 {
-                            Circle()
-                                .fill(.red)
-                                .frame(width: 7, height: 7)
-                                .offset(x: -7, y: 7)
+                            .frame(width: 38, height: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .monitoGlassCircle()
+                    .fixedSize()
+
+                    // Combined rounded pill [🔍 | ...]
+                    HStack(spacing: 0) {
+                        Button {
+                            withAnimation(.snappy) {
+                                isShowingSearch.toggle()
+                                if !isShowingSearch { appState.searchText = "" }
+                            }
+                        } label: {
+                            Image(systemName: isShowingSearch ? "xmark" : "magnifyingglass")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(isShowingSearch ? Color.blue : Color.primary)
+                                .frame(width: 40, height: 38)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.12))
+                            .frame(width: 1, height: 18)
+
+                        Menu {
+                            Menu("排序方式") {
+                                ForEach(NodeSortOption.allCases) { opt in
+                                    Button {
+                                        appState.sortOption = opt
+                                    } label: {
+                                        Label(opt.title, systemImage: appState.sortOption == opt ? "checkmark" : "")
+                                    }
+                                }
+                            }
+                            Menu("卡片外观") {
+                                ForEach(CardStyle.allCases) { style in
+                                    Button {
+                                        appState.appearance.cardStyle = style
+                                        appState.saveToDisk()
+                                    } label: {
+                                        Label(style.title, systemImage: appState.appearance.cardStyle == style ? "checkmark" : "")
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button {
+                                Task { await appState.refreshAllNow() }
+                            } label: {
+                                Label("立即刷新", systemImage: "arrow.clockwise")
+                            }
+                            Button {
+                                isShowingInbox = true
+                            } label: {
+                                Label(
+                                    appState.unreadInboxCount > 0 ? "通知收件箱 (\(appState.unreadInboxCount))" : "通知收件箱",
+                                    systemImage: "bell"
+                                )
+                            }
+                            Button {
+                                withAnimation(.snappy) {
+                                    activeTab = .settings
+                                }
+                            } label: {
+                                Label("设置与同步", systemImage: "gearshape")
+                            }
+                        } label: {
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 40, height: 38)
+                                    .contentShape(Rectangle())
+                                if appState.unreadInboxCount > 0 {
+                                    Circle()
+                                        .fill(.red)
+                                        .frame(width: 7, height: 7)
+                                        .offset(x: -7, y: 7)
+                                }
+                            }
                         }
                     }
+                    .monitoLiquidGlassCapsule()
+                    .fixedSize()
                 }
             }
-            .background(headerControlBackground, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(headerControlBorder, lineWidth: 0.8)
-            )
-            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 8, x: 0, y: 2)
-            .fixedSize()
         }
         .padding(.vertical, 2)
-    }
-
-    private var headerControlBackground: AnyShapeStyle {
-        colorScheme == .dark
-            ? AnyShapeStyle(Color(.secondarySystemGroupedBackground))
-            : AnyShapeStyle(Color.white.opacity(0.95))
-    }
-
-    private var headerControlBorder: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.06)
     }
 
     private var headerPanelDisplayName: String {
@@ -449,29 +425,6 @@ struct RootDashboardView: View {
         .padding(32)
         .frame(maxWidth: .infinity)
         .monitoCard(cornerRadius: 22)
-    }
-
-    // MARK: - Bottom Floating 2-Tab Liquid Glass Capsule (IMG_0145, IMG_0147)
-
-    private var bottomTabCapsule: some View {
-        MonitoFloatingTabBar(
-            items: [
-                MonitoFloatingTabItem(
-                    id: DashboardRootTab.nodes,
-                    title: "节点",
-                    systemImage: "list.bullet.rectangle.portrait",
-                    activeImage: "list.bullet.rectangle.portrait.fill"
-                ),
-                MonitoFloatingTabItem(
-                    id: DashboardRootTab.settings,
-                    title: "设置",
-                    systemImage: "gearshape",
-                    activeImage: "gearshape.fill"
-                )
-            ],
-            selection: $activeTab,
-            compact: false
-        )
     }
 
     private var floatingTerminalPill: some View {

@@ -77,7 +77,7 @@ struct NodeOverviewView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, topInsetPadding)
-            .padding(.bottom, 94)
+            .padding(.bottom, 24)
         }
         .refreshable {
             await onRefresh()

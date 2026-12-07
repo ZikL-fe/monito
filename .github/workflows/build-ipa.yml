@@ -26,7 +26,7 @@ concurrency:
 jobs:
   build-unsigned-ipa:
     name: Build Unsigned iOS IPA
-    runs-on: macos-15
+    runs-on: macos-26
 
     steps:
       - name: Checkout repository
@@ -34,17 +34,24 @@ jobs:
 
       - name: Select Xcode with iOS SDK
         run: |
-          if xcodebuild -showsdks 2>/dev/null | grep -q "iphoneos"; then
-            echo "Default Xcode already includes iphoneos SDK"
-          else
+          for xapp in $(ls -dr /Applications/Xcode_26*.app /Applications/Xcode.app /Applications/Xcode*.app 2>/dev/null); do
+            if [ -d "$xapp" ] && sudo xcode-select -s "$xapp/Contents/Developer" 2>/dev/null; then
+              if xcodebuild -showsdks 2>/dev/null | grep -q "iphoneos26"; then
+                echo "Selected Xcode 26: $xapp"
+                break
+              fi
+            fi
+          done
+          if ! xcodebuild -showsdks 2>/dev/null | grep -q "iphoneos"; then
             for xapp in $(ls -dr /Applications/Xcode*.app 2>/dev/null); do
               if sudo xcode-select -s "$xapp/Contents/Developer" 2>/dev/null && xcodebuild -showsdks | grep -q "iphoneos"; then
-                echo "Selected Xcode: $xapp"
+                echo "Selected fallback Xcode: $xapp"
                 break
               fi
             done
           fi
           xcodebuild -version
+          xcodebuild -showsdks | grep -E "iphoneos|iphonesimulator"
 
       - name: Install XcodeGen
         run: |
@@ -61,10 +68,10 @@ jobs:
           path: |
             .spm-cache
             build/DerivedData
-          key: ${{ runner.os }}-ios-xcode-${{ hashFiles('project.yml') }}-${{ hashFiles('**/*.swift') }}
+          key: ${{ runner.os }}-ios26-xcode26-${{ hashFiles('project.yml') }}-${{ hashFiles('**/*.swift') }}
           restore-keys: |
-            ${{ runner.os }}-ios-xcode-${{ hashFiles('project.yml') }}-
-            ${{ runner.os }}-ios-xcode-
+            ${{ runner.os }}-ios26-xcode26-${{ hashFiles('project.yml') }}-
+            ${{ runner.os }}-ios26-xcode26-
 
       - name: Resolve Swift Packages
         run: |
