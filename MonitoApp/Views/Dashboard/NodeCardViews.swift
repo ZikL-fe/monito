@@ -1,5 +1,133 @@
 import SwiftUI
 
+enum TrafficQuotaStatus: Equatable, Sendable {
+    case normal
+    case warning
+    case critical
+    case exceeded
+}
+
+struct TrafficQuotaMetrics: Equatable, Sendable {
+    let usedBytes: Int64
+    let limitBytes: Int64
+    let rawRatio: Double
+    let clampedProgress: Double
+    let percent: Double
+    let isExceeded: Bool
+    let status: TrafficQuotaStatus
+
+    init(metrics: NodeMetrics, billing: BillingAndPlanConfig) {
+        let up = max(0, metrics.totalUpBytes)
+        let down = max(0, metrics.totalDownBytes)
+        let used: Int64
+        switch billing.trafficLimitType {
+        case .max:
+            used = max(up, down)
+        case .sum:
+            let (sum, overflow) = up.addingReportingOverflow(down)
+            used = overflow ? Int64.max : sum
+        case .min:
+            used = min(up, down)
+        case .up:
+            used = up
+        case .down:
+            used = down
+        }
+
+        let limit = max(1, billing.trafficLimitBytes)
+        let raw = max(0.0, Double(used) / Double(limit))
+        let pct = raw * 100.0
+        let exceeded = billing.trafficLimitBytes > 0 && used > billing.trafficLimitBytes
+
+        self.usedBytes = used
+        self.limitBytes = limit
+        self.rawRatio = raw
+        self.clampedProgress = min(1.0, raw)
+        self.percent = pct
+        self.isExceeded = exceeded
+
+        if exceeded {
+            self.status = .exceeded
+        } else if pct >= 90.0 {
+            self.status = .critical
+        } else if pct >= 75.0 {
+            self.status = .warning
+        } else {
+            self.status = .normal
+        }
+    }
+
+    var percentText: String {
+        String(format: "%.1f%%", percent)
+    }
+
+    var overageBytes: Int64 {
+        max(0, usedBytes - limitBytes)
+    }
+
+    var statusBadgeTitle: String? {
+        switch status {
+        case .normal: return nil
+        case .warning: return "接近上限"
+        case .critical: return "即将耗尽"
+        case .exceeded: return "已超额"
+        }
+    }
+
+    var accentColor: Color {
+        switch status {
+        case .normal: return Color(hex: "#3B82F6")
+        case .warning: return Color(hex: "#F59E0B")
+        case .critical, .exceeded: return Color(hex: "#EF4444")
+        }
+    }
+
+    var darkSurfaceAccentColor: Color {
+        switch status {
+        case .normal: return Color(hex: "#60A5FA")
+        case .warning: return Color(hex: "#FBBF24")
+        case .critical, .exceeded: return Color(hex: "#F87171")
+        }
+    }
+
+    var gradientColors: [Color] {
+        switch status {
+        case .normal: return [Color(hex: "#38BDF8"), Color(hex: "#2563EB")]
+        case .warning: return [Color(hex: "#FBBF24"), Color(hex: "#F59E0B")]
+        case .critical: return [Color(hex: "#F87171"), Color(hex: "#EF4444")]
+        case .exceeded: return [Color(hex: "#F87171"), Color(hex: "#DC2626")]
+        }
+    }
+}
+
+struct TrafficProgressBarView: View {
+    let quota: TrafficQuotaMetrics
+    var trackColor: Color = Color.primary.opacity(0.08)
+    var height: CGFloat = 7
+    var minFillWidth: CGFloat = 6
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(trackColor)
+                if quota.clampedProgress > 0 {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: quota.gradientColors,
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: min(geo.size.width, max(minFillWidth, geo.size.width * quota.clampedProgress)))
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
 struct NodeCardRouterView: View {
     let node: ServerNode
     var index: Int = 0
@@ -130,11 +258,11 @@ private struct GradientNodeCardView: View {
             // Header: Flag + Name (+ optional temp/offline) + Stacked ↓ / ↑ speeds
             HStack(alignment: .center, spacing: 10) {
                 if let node {
-                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                    RealFlagIconView(region: node.region, style: appearance.flagStyle, size: 24)
                 } else {
                     RoundedRectangle(cornerRadius: appearance.flagStyle == .square ? 5 : 12, style: .continuous)
                         .fill(Color.white.opacity(0.14))
-                        .frame(width: appearance.flagStyle == .square ? 29 : 24, height: 21)
+                        .frame(width: appearance.flagStyle == .square ? 30 : 24, height: appearance.flagStyle == .square ? 22 : 24)
                 }
 
                 HStack(spacing: 6) {
@@ -390,11 +518,11 @@ private struct FullNodeCardView: View {
             // Header: Flag + Name + Temp/Group + Online Pill
             HStack(spacing: 10) {
                 if let node {
-                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 26)
+                    RealFlagIconView(region: node.region, style: appearance.flagStyle, size: 26)
                 } else {
                     RoundedRectangle(cornerRadius: appearance.flagStyle == .square ? 5 : 13, style: .continuous)
                         .fill(Color.primary.opacity(0.08))
-                        .frame(width: appearance.flagStyle == .square ? 31 : 26, height: 22)
+                        .frame(width: appearance.flagStyle == .square ? 33 : 26, height: appearance.flagStyle == .square ? 24 : 26)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     if let node {
@@ -415,6 +543,7 @@ private struct FullNodeCardView: View {
                             }
                         }
                         HStack(spacing: 5) {
+                            RealOSIconView(osName: node.os, osKind: node.osKind, size: 12, monochromeTint: .secondary)
                             Text(node.os)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -566,7 +695,7 @@ private struct CollapsedNodeCardView: View {
     var body: some View {
         HStack(spacing: 10) {
             if let node {
-                FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                RealFlagIconView(region: node.region, style: appearance.flagStyle, size: 24)
                 Circle()
                     .fill(node.isOnline ? Color(hex: "#16A34A") : Color.red)
                     .frame(width: 7, height: 7)
@@ -623,7 +752,7 @@ private struct GlassWidgetNodeCardView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 if let node {
-                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                    RealFlagIconView(region: node.region, style: appearance.flagStyle, size: 24)
                     Text(node.name)
                         .font(.headline.weight(.bold))
                         .lineLimit(1)
@@ -706,7 +835,7 @@ private struct SegmentedNodeCardView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if let node {
-                    FlagBadge(region: node.region, style: appearance.flagStyle, size: 24)
+                    RealFlagIconView(region: node.region, style: appearance.flagStyle, size: 24)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(node.name)
                             .font(.headline.weight(.bold))
@@ -755,33 +884,37 @@ private struct SegmentedNodeCardView: View {
 
             Divider().opacity(0.4)
 
-            HStack(spacing: 6) {
-                if isSkeleton || node == nil {
-                    SkeletonShimmerPill(width: 110, height: 12, isDarkSurface: false)
-                    Spacer()
-                } else if let node {
-                    Text("↓ \(Formatters.speed(node.metrics.netDownBps))  ↑ \(Formatters.speed(node.metrics.netUpBps))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    Spacer(minLength: 4)
-                    if node.billing.trafficLimitBytes > 0 {
-                        let used: Int64 = {
-                            switch node.billing.trafficLimitType {
-                            case .max: return max(node.metrics.totalUpBytes, node.metrics.totalDownBytes)
-                            case .sum: return node.metrics.totalUpBytes + node.metrics.totalDownBytes
-                            case .min: return min(node.metrics.totalUpBytes, node.metrics.totalDownBytes)
-                            case .up: return node.metrics.totalUpBytes
-                            case .down: return node.metrics.totalDownBytes
-                            }
-                        }()
-                        Text("流量 \(Formatters.bytesCompact(used)) / \(Formatters.bytesCompact(node.billing.trafficLimitBytes))")
-                            .font(.caption2.monospacedDigit())
+            let quota: TrafficQuotaMetrics? = (!isSkeleton && (node?.billing.trafficLimitBytes ?? 0) > 0)
+                ? node.map { TrafficQuotaMetrics(metrics: $0.metrics, billing: $0.billing) }
+                : nil
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    if isSkeleton || node == nil {
+                        SkeletonShimmerPill(width: 110, height: 12, isDarkSurface: false)
+                        Spacer()
+                    } else if let node {
+                        Text("↓ \(Formatters.speed(node.metrics.netDownBps))  ↑ \(Formatters.speed(node.metrics.netUpBps))")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                            .minimumScaleFactor(0.75)
+                        Spacer(minLength: 4)
+                        if let quota {
+                            let trafficText = quota.isExceeded
+                                ? "流量 \(Formatters.bytesCompact(quota.usedBytes)) / \(Formatters.bytesCompact(quota.limitBytes)) · 超额 \(quota.percentText)"
+                                : "流量 \(Formatters.bytesCompact(quota.usedBytes)) / \(Formatters.bytesCompact(quota.limitBytes)) (\(quota.percentText))"
+                            Text(trafficText)
+                                .font(.caption2.weight(quota.status == .normal ? .regular : .semibold).monospacedDigit())
+                                .foregroundStyle(quota.status == .normal ? Color.secondary : quota.accentColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.68)
+                        }
                     }
+                }
+
+                if let quota {
+                    TrafficProgressBarView(quota: quota, height: 3, minFillWidth: 4)
                 }
             }
             .padding(.horizontal, 14)

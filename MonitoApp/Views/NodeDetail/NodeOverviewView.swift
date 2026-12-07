@@ -118,7 +118,7 @@ struct NodeOverviewView: View {
     private var hardwareSummaryCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                FlagBadge(region: node.region, style: appState.appearance.flagStyle, size: 30)
+                RealFlagIconView(region: node.region, style: appState.appearance.flagStyle, size: 30)
                 Text(node.name)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(cardPrimaryText)
@@ -143,7 +143,14 @@ struct NodeOverviewView: View {
                     icon: "server.rack",
                     label: "操作系统",
                     value: node.os,
-                    customIcon: AnyView(OSDistroBadge(osName: node.os)),
+                    customIcon: AnyView(
+                        RealOSIconView(
+                            osName: node.os,
+                            osKind: node.osKind,
+                            size: 17,
+                            monochromeTint: cardPrimaryText
+                        )
+                    ),
                     isDarkSurface: isDarkCardSurface
                 )
                 InfoSubPill(
@@ -204,67 +211,66 @@ struct NodeOverviewView: View {
 
     // MARK: - 2. Inline Traffic Quota Card (IMG_0150)
 
-    private var trafficUsedBytes: Int64 {
-        let up = node.metrics.totalUpBytes
-        let down = node.metrics.totalDownBytes
-        switch node.billing.trafficLimitType {
-        case .max: return max(up, down)
-        case .sum: return up + down
-        case .min: return min(up, down)
-        case .up: return up
-        case .down: return down
-        }
-    }
-
     private var trafficQuotaCard: some View {
-        let limit = max(1, node.billing.trafficLimitBytes)
-        let used = max(0, trafficUsedBytes)
-        let ratio = min(1.0, max(0.0, Double(used) / Double(limit)))
-        let percentText = String(format: "%.1f%%", ratio * 100.0)
+        let quota = TrafficQuotaMetrics(metrics: node.metrics, billing: node.billing)
+        let iconTint = isDarkCardSurface ? quota.darkSurfaceAccentColor : quota.accentColor
+        let percentForeground: Color = {
+            switch quota.status {
+            case .normal: return cardPrimaryText
+            case .warning, .critical, .exceeded: return iconTint
+            }
+        }()
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "chart.pie.fill")
+                Image(systemName: quota.isExceeded ? "exclamationmark.triangle.fill" : "chart.pie.fill")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(hex: "#60A5FA"))
+                    .foregroundStyle(iconTint)
                     .frame(width: 24, height: 24)
-                    .background(Color(hex: "#3B82F6").opacity(0.16), in: Circle())
+                    .background(quota.accentColor.opacity(0.16), in: Circle())
                 Text("流量")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(cardPrimaryText)
                     .lineLimit(1)
+                if let badgeTitle = quota.statusBadgeTitle {
+                    Text(badgeTitle)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(iconTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(quota.accentColor.opacity(0.18), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize()
+                }
                 Spacer(minLength: 8)
-                Text(percentText)
+                Text(quota.percentText)
                     .font(.system(size: 15, weight: .bold).monospacedDigit())
-                    .foregroundStyle(cardPrimaryText)
+                    .foregroundStyle(percentForeground)
                     .lineLimit(1)
                     .fixedSize()
             }
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(isDarkCardSurface ? Color.white.opacity(0.12) : Color.primary.opacity(0.08))
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(hex: "#38BDF8"), Color(hex: "#2563EB")],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .frame(width: max(6, geo.size.width * ratio))
-                }
-            }
-            .frame(height: 7)
+            TrafficProgressBarView(
+                quota: quota,
+                trackColor: isDarkCardSurface ? Color.white.opacity(0.12) : Color.primary.opacity(0.08),
+                height: 7,
+                minFillWidth: 6
+            )
 
             HStack {
-                Text("\(Formatters.bytes(used)) / \(Formatters.bytes(limit))")
+                Text("\(Formatters.bytes(quota.usedBytes)) / \(Formatters.bytes(quota.limitBytes))")
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
                     .foregroundStyle(cardPrimaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer(minLength: 6)
+                if quota.isExceeded {
+                    Text("超出 \(Formatters.bytes(quota.overageBytes))")
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(iconTint)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
         }
         .padding(14)
