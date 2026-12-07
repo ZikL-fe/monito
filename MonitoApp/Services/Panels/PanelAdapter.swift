@@ -67,6 +67,7 @@ public protocol PanelAdapter: Sendable {
     func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets?
     func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode]
     func fetchNodeDetail(node: ServerNode, secrets: PanelSecrets?) async throws -> ServerNode
+    func fetchNodeHistory(node: ServerNode, range: MetricTimeRange, secrets: PanelSecrets?) async throws -> NodeHistorySnapshot?
     func streamRealtimeUpdates(
         secrets: PanelSecrets?,
         onUpdate: @escaping @Sendable ([ServerNode]) -> Void,
@@ -103,6 +104,10 @@ public protocol PanelAdapter: Sendable {
 public extension PanelAdapter {
     func fetchNodeDetail(node: ServerNode, secrets: PanelSecrets?) async throws -> ServerNode {
         node
+    }
+
+    func fetchNodeHistory(node: ServerNode, range: MetricTimeRange, secrets: PanelSecrets?) async throws -> NodeHistorySnapshot? {
+        nil
     }
 
     func streamRealtimeUpdates(
@@ -373,7 +378,8 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = max(timeout * 2, 30)
-        config.waitsForConnectivity = true
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 12
         config.allowsCellularAccess = true
         config.allowsConstrainedNetworkAccess = true
         config.allowsExpensiveNetworkAccess = true
@@ -526,6 +532,7 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
         req.httpBody = body
         req.timeoutInterval = timeout ?? effectiveTimeout
         req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.assumesHTTP3Capable = false
 
         func setHeader(_ key: String, _ value: String) {
             if let existingKey = req.allHTTPHeaderFields?.keys.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {

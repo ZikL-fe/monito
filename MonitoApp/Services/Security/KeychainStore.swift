@@ -5,33 +5,55 @@ public actor KeychainStore {
     public static let shared = KeychainStore()
 
     private let service = "com.monito.app.credentials"
+    private var secretsCache: [UUID: PanelSecrets?] = [:]
+    private var webdavPasswordCache: [UUID: String?] = [:]
 
     public func saveSecrets(_ secrets: PanelSecrets, for panelID: UUID) throws {
         let data = try JSONEncoder().encode(secrets)
         try saveData(data, account: "panel.\(panelID.uuidString)")
+        secretsCache[panelID] = .some(secrets)
     }
 
     public func loadSecrets(for panelID: UUID) -> PanelSecrets? {
-        guard let data = loadData(account: "panel.\(panelID.uuidString)") else { return nil }
-        return try? JSONDecoder().decode(PanelSecrets.self, from: data)
+        if let cached = secretsCache[panelID] {
+            return cached
+        }
+        guard let data = loadData(account: "panel.\(panelID.uuidString)") else {
+            secretsCache[panelID] = .some(nil)
+            return nil
+        }
+        let decoded = try? JSONDecoder().decode(PanelSecrets.self, from: data)
+        secretsCache[panelID] = .some(decoded)
+        return decoded
     }
 
     public func deleteSecrets(for panelID: UUID) {
         deleteData(account: "panel.\(panelID.uuidString)")
+        secretsCache[panelID] = .some(nil)
     }
 
     public func saveWebDAVPassword(_ password: String, for targetID: UUID) throws {
         guard let data = password.data(using: .utf8) else { return }
         try saveData(data, account: "webdav.\(targetID.uuidString)")
+        webdavPasswordCache[targetID] = .some(password)
     }
 
     public func loadWebDAVPassword(for targetID: UUID) -> String? {
-        guard let data = loadData(account: "webdav.\(targetID.uuidString)") else { return nil }
-        return String(data: data, encoding: .utf8)
+        if let cached = webdavPasswordCache[targetID] {
+            return cached
+        }
+        guard let data = loadData(account: "webdav.\(targetID.uuidString)") else {
+            webdavPasswordCache[targetID] = .some(nil)
+            return nil
+        }
+        let decoded = String(data: data, encoding: .utf8)
+        webdavPasswordCache[targetID] = .some(decoded)
+        return decoded
     }
 
     public func deleteWebDAVPassword(for targetID: UUID) {
         deleteData(account: "webdav.\(targetID.uuidString)")
+        webdavPasswordCache[targetID] = .some(nil)
     }
 
     // MARK: - Raw Keychain Operations

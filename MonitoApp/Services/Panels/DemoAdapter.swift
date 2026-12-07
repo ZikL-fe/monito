@@ -62,6 +62,145 @@ public final class DemoAdapter: PanelAdapter, @unchecked Sendable {
         node
     }
 
+    public func fetchNodeHistory(node: ServerNode, range: MetricTimeRange, secrets: PanelSecrets?) async throws -> NodeHistorySnapshot? {
+        guard let hours = range.hours else { return nil }
+
+        let now = Date()
+        let pointCount: Int
+        switch range {
+        case .realtime: return nil
+        case .hours6: pointCount = 96
+        case .hours12: pointCount = 120
+        case .day1: pointCount = 144
+        case .day30: pointCount = 180
+        }
+
+        let totalSeconds = Double(hours) * 3600.0
+        let stepSeconds = max(60.0, floor(totalSeconds / Double(pointCount)))
+        let endBucket = floor(now.timeIntervalSince1970 / stepSeconds) * stepSeconds
+        let startBucket = endBucket - Double(pointCount - 1) * stepSeconds
+
+        // Deterministic per-node phase offset
+        let seed = node.remoteID.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        let phase = Double(abs(seed % 17)) * 0.37
+
+        let baseCPU = max(3.0, min(65.0, node.metrics.cpuPercent > 0 ? node.metrics.cpuPercent : 12.0))
+        let baseRAM = max(15.0, min(85.0, node.metrics.ramPercent > 0 ? node.metrics.ramPercent : 54.0))
+        let baseSwap = max(0.0, min(60.0, node.metrics.swapPercent))
+        let baseDown = max(12_000.0, Double(node.metrics.netDownBps))
+        let baseUp = max(18_000.0, Double(node.metrics.netUpBps))
+        let baseTCP = max(40.0, Double(node.metrics.tcpConnections))
+        let baseUDP = max(4.0, Double(node.metrics.udpConnections))
+        let baseProc = max(80.0, Double(node.metrics.processCount))
+        let baseLoad = max(0.15, node.metrics.load1)
+
+        var cpuHistory: [MetricSample] = []
+        var ramHistory: [MetricSample] = []
+        var netHistory: [MetricSample] = []
+        var connHistory: [MetricSample] = []
+        var loadHistory: [MetricSample] = []
+        cpuHistory.reserveCapacity(pointCount)
+        ramHistory.reserveCapacity(pointCount)
+        netHistory.reserveCapacity(pointCount)
+        connHistory.reserveCapacity(pointCount)
+        loadHistory.reserveCapacity(pointCount)
+
+        for i in 0..<pointCount {
+            let ts = Date(timeIntervalSince1970: startBucket + Double(i) * stepSeconds)
+            let progress = Double(i) / Double(max(1, pointCount - 1))
+            let wave1 = sin(progress * .pi * 6.0 + phase)
+            let wave2 = cos(progress * .pi * 14.0 + phase * 1.3)
+            let burst = (i % 23 == 11) ? 1.8 : 1.0
+
+            let cpu = min(98.0, max(1.0, baseCPU + wave1 * 6.5 + wave2 * 3.2 + (burst > 1.0 ? 11.0 : 0.0)))
+            let ram = min(96.0, max(5.0, baseRAM + wave1 * 3.5 + progress * 2.0))
+            let swap = min(90.0, max(0.0, baseSwap + wave1 * 1.2))
+            let down = max(2_000.0, baseDown * (1.0 + 0.55 * (wave1 + 1.0)) * burst)
+            let up = max(2_000.0, baseUp * (1.0 + 0.45 * (wave2 + 1.0)) * burst)
+            let tcp = max(8.0, baseTCP + wave1 * 42.0 + wave2 * 18.0)
+            let udp = max(1.0, baseUDP + wave2 * 4.0)
+            let proc = max(40.0, baseProc + wave1 * 6.0)
+            let l1 = max(0.05, baseLoad * (1.0 + 0.35 * wave1 + 0.15 * wave2))
+            let l5 = max(0.05, baseLoad * (1.0 + 0.25 * wave1))
+            let l15 = max(0.05, baseLoad * (1.0 + 0.15 * wave1))
+
+            cpuHistory.append(MetricSample(timestamp: ts, value: cpu))
+            ramHistory.append(MetricSample(timestamp: ts, value: ram, secondaryValue: swap))
+            netHistory.append(MetricSample(timestamp: ts, value: down, secondaryValue: up))
+            connHistory.append(MetricSample(timestamp: ts, value: tcp, secondaryValue: udp, tertiaryValue: proc))
+            loadHistory.append(MetricSample(timestamp: ts, value: l1, secondaryValue: l5, tertiaryValue: l15))
+        }
+
+        let baseTasks = node.pingTasks.isEmpty
+            ? [
+                PingTaskSummary(id: 1, name: "电信 CT", type: "icmp", target: "202.97.x.x", intervalSeconds: 60, latestMs: 146, avgMs: 148, minMs: 140, maxMs: 168, lossPercent: 0),
+                PingTaskSummary(id: 2, name: "联通 CU", type: "tcp", target: "219.158.x.x:443", intervalSeconds: 60, latestMs: 132, avgMs: 135, minMs: 129, maxMs: 150, lossPercent: 0),
+                PingTaskSummary(id: 3, name: "移动 CM", type: "icmp", target: "221.176.x.x", intervalSeconds: 60, latestMs: 164, avgMs: 171, minMs: 158, maxMs: 205, lossPercent: 0.5)
+            ]
+            : node.pingTasks
+
+        let pingTasks: [PingTaskSummary] = baseTasks.enumerated().map { taskIdx, task in
+            let baseLatency = Double(max(12, task.avgMs > 0 ? task.avgMs : (task.latestMs > 0 ? task.latestMs : 120)))
+            var points: [PingPoint] = []
+            points.reserveCapacity(pointCount)
+            var validLatencies: [Int] = []
+            var lossCount = 0
+
+            for i in 0..<pointCount {
+                let ts = Date(timeIntervalSince1970: startBucket + Double(i) * stepSeconds)
+                let progress = Double(i) / Double(max(1, pointCount - 1))
+                // Deterministic packet-loss gap on third task to exercise gap breaks
+                if taskIdx == 2 && (i == pointCount / 3 || i == (pointCount * 2) / 3) {
+                    points.append(PingPoint(time: ts, latencyMs: -1))
+                    lossCount += 1
+                    continue
+                }
+                let jitter = sin(progress * .pi * 8.0 + phase + Double(taskIdx) * 1.1) * 9.0
+                    + cos(progress * .pi * 19.0 + Double(taskIdx)) * 4.5
+                let peak = (i % 31 == (taskIdx * 7 + 5) % 31) ? 18.0 : 0.0
+                let ms = max(4, Int(round(baseLatency + jitter + peak)))
+                points.append(PingPoint(time: ts, latencyMs: ms))
+                validLatencies.append(ms)
+            }
+
+            let sortedValid = validLatencies.sorted()
+            let avg = validLatencies.isEmpty ? 0 : validLatencies.reduce(0, +) / validLatencies.count
+            let minV = sortedValid.first ?? 0
+            let maxV = sortedValid.last ?? 0
+            let p50 = sortedValid.isEmpty ? nil : sortedValid[sortedValid.count / 2]
+            let p99 = sortedValid.isEmpty ? nil : sortedValid[min(sortedValid.count - 1, Int(Double(sortedValid.count) * 0.99))]
+            let lossPct = points.isEmpty ? 0 : Double(lossCount) / Double(points.count) * 100.0
+            let latest = validLatencies.last ?? -1
+
+            return PingTaskSummary(
+                id: task.id,
+                name: task.name,
+                type: task.type,
+                target: task.target,
+                intervalSeconds: task.intervalSeconds,
+                latestMs: latest,
+                avgMs: avg,
+                minMs: minV,
+                maxMs: maxV,
+                p50Ms: p50,
+                p99Ms: p99,
+                lossPercent: lossPct,
+                history: points
+            )
+        }
+
+        return NodeHistorySnapshot(
+            range: range,
+            fetchedAt: now,
+            cpuHistory: cpuHistory,
+            ramHistory: ramHistory,
+            netHistory: netHistory,
+            connHistory: connHistory,
+            loadHistory: loadHistory,
+            pingTasks: pingTasks
+        )
+    }
+
     public func streamRealtimeUpdates(
         secrets: PanelSecrets?,
         onUpdate: @escaping @Sendable ([ServerNode]) -> Void,

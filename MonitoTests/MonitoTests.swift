@@ -1075,6 +1075,184 @@ final class MonitoTests: XCTestCase {
         XCTAssertEqual(RealFlagIconCatalog.assetName(for: "ac", style: .square), "flag_ci_ac")
         XCTAssertNil(RealFlagIconCatalog.assetName(for: "mars-1", style: .circle))
     }
+
+    func testMetricTimeRangePropertiesAndCacheTTL() {
+        XCTAssertEqual(MetricTimeRange.allCases, [.realtime, .hours6, .hours12, .day1, .day30])
+        XCTAssertEqual(MetricTimeRange.realtime.label, "实时")
+        XCTAssertNil(MetricTimeRange.realtime.hours)
+        XCTAssertEqual(MetricTimeRange.realtime.pingQueryHours, 1)
+        XCTAssertEqual(MetricTimeRange.realtime.cacheTTL, 0)
+
+        XCTAssertEqual(MetricTimeRange.hours6.label, "6h")
+        XCTAssertEqual(MetricTimeRange.hours6.hours, 6)
+        XCTAssertEqual(MetricTimeRange.hours6.pingQueryHours, 6)
+        XCTAssertEqual(MetricTimeRange.hours6.cacheTTL, 60)
+
+        XCTAssertEqual(MetricTimeRange.hours12.label, "12h")
+        XCTAssertEqual(MetricTimeRange.hours12.hours, 12)
+        XCTAssertEqual(MetricTimeRange.hours12.pingQueryHours, 12)
+        XCTAssertEqual(MetricTimeRange.hours12.cacheTTL, 120)
+
+        XCTAssertEqual(MetricTimeRange.day1.label, "1d")
+        XCTAssertEqual(MetricTimeRange.day1.hours, 24)
+        XCTAssertEqual(MetricTimeRange.day1.pingQueryHours, 24)
+        XCTAssertEqual(MetricTimeRange.day1.cacheTTL, 180)
+
+        XCTAssertEqual(MetricTimeRange.day30.label, "30d")
+        XCTAssertEqual(MetricTimeRange.day30.hours, 720)
+        XCTAssertEqual(MetricTimeRange.day30.pingQueryHours, 720)
+        XCTAssertEqual(MetricTimeRange.day30.cacheTTL, 600)
+    }
+
+    func testKomariFixedBucketDownsamplingMetricSamplesAndPingPoints() {
+        let baseTs: TimeInterval = 1_760_000_000
+        // 1. Below threshold (<= 240): returned sorted without downsampling
+        let small = (0..<100).map { i in
+            MetricSample(
+                timestamp: Date(timeIntervalSince1970: baseTs + Double(i) * 60),
+                value: Double(i),
+                secondaryValue: Double(i * 2)
+            )
+        }
+        let smallOut = KomariAdapter.downsampleMetricSamples(small, rangeHours: 6)
+        XCTAssertEqual(smallOut.count, 100)
+        XCTAssertEqual(smallOut.first?.value, 0)
+        XCTAssertEqual(smallOut.last?.value, 99)
+
+        // 2. Large 24h series (1440 points): deterministic fixed wall-clock buckets <= 240
+        let largeMetrics = (0..<1440).map { i in
+            MetricSample(
+                timestamp: Date(timeIntervalSince1970: baseTs + Double(i) * 60),
+                value: 20.0 + Double(i % 10),
+                secondaryValue: 50.0,
+                tertiaryValue: 100.0
+            )
+        }
+        let downsampledA = KomariAdapter.downsampleMetricSamples(largeMetrics, rangeHours: 24)
+        let downsampledB = KomariAdapter.downsampleMetricSamples(largeMetrics.reversed(), rangeHours: 24)
+        XCTAssertLessThanOrEqual(downsampledA.count, KomariAdapter.historicalDownsampleThreshold)
+        XCTAssertGreaterThan(downsampledA.count, 100)
+        XCTAssertEqual(downsampledA.map(\.timestamp), downsampledB.map(\.timestamp))
+        XCTAssertEqual(downsampledA.map(\.value), downsampledB.map(\.value))
+        XCTAssertEqual(downsampledA.first?.secondaryValue ?? 0, 50.0, accuracy: 0.001)
+        XCTAssertEqual(downsampledA.first?.tertiaryValue ?? 0, 100.0, accuracy: 0.001)
+
+        // 3. Large ping series with an all-loss window preserves -1 gap bucket
+        let largePings: [PingPoint] = (0..<1200).map { i in
+            let ts = Date(timeIntervalSince1970: baseTs + Double(i) * 60)
+            // 30-minute total outage window in the middle
+            if i >= 500 && i < 530 {
+                return PingPoint(time: ts, latencyMs: -1)
+            }
+            return PingPoint(time: ts, latencyMs: 40 + (i % 5))
+        }
+        let downsampledPings = KomariAdapter.downsamplePingPoints(largePings, rangeHours: 24)
+        XCTAssertLessThanOrEqual(downsampledPings.count, KomariAdapter.historicalDownsampleThreshold)
+        XCTAssertTrue(downsampledPings.contains { $0.latencyMs == -1 })
+        XCTAssertTrue(downsampledPings.contains { $0.latencyMs >= 40 && $0.latencyMs <= 44 })
+    }
+
+    func testKomariNegativeCapabilityCachingAndISO8601Parsing() async {
+        let panel = PanelConfig(name: "Komari-Cap", type: .komari, baseURL: "https://komari.zikl.dev")
+        let adapter = KomariAdapter(panel: panel)
+
+        XCTAssertTrue(adapter.supportsPingMetricStats)
+        XCTAssertTrue(adapter.supportsQueryMetrics)
+
+        adapter.markRPC2MethodUnsupported("public:getPingMetricStats")
+        XCTAssertFalse(adapter.supportsPingMetricStats)
+        XCTAssertTrue(adapter.supportsQueryMetrics)
+
+        // Calling a cached-unsupported RPC2 method throws unsupportedOperation immediately without hitting network
+        do {
+            _ = try await adapter.callRPC2(method: "public:getPingMetricStats", params: ["uuid": "u1"], secrets: nil)
+            XCTFail("Expected cached unsupportedOperation error")
+        } catch let err as PanelAdapterError {
+            if case .unsupportedOperation = err {
+                // expected
+            } else {
+                XCTFail("Unexpected PanelAdapterError: \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // Cached ISO8601 parser handles fractional seconds, basic UTC, timezone offsets, and invalid inputs
+        let withFrac = KomariAdapter.parseISO8601("2026-10-26T16:31:36.456Z")
+        let withoutFrac = KomariAdapter.parseISO8601("2026-10-26T16:31:36Z")
+        let withOffset = KomariAdapter.parseISO8601("2026-10-27T00:31:36+08:00")
+        XCTAssertNotNil(withFrac)
+        XCTAssertNotNil(withoutFrac)
+        XCTAssertEqual(withoutFrac, withOffset)
+        XCTAssertNil(KomariAdapter.parseISO8601(""))
+        XCTAssertNil(KomariAdapter.parseISO8601("not-a-date"))
+        if let withoutFrac {
+            XCTAssertEqual(KomariAdapter.formatISO8601(withoutFrac), "2026-10-26T16:31:36Z")
+        }
+
+        // Verify PanelHTTPClient disables HTTP/3 QUIC by default to avoid LiveContainer proxy stalls
+        let client = PanelHTTPClient(panelID: panel.id)
+        let req = client.buildURLRequest(url: URL(string: "https://komari.zikl.dev/api/rpc2")!)
+        XCTAssertFalse(req.assumesHTTP3Capable)
+    }
+
+    @MainActor
+    func testAppStateHistoryCacheTTLAdapterReuseAndDemoHistory() async {
+        let appState = AppState()
+        let demoPanel = PanelConfig(name: "Demo-History", type: .demo, baseURL: "https://demo.local", authMode: .guest)
+        appState.panels = [demoPanel]
+
+        // Adapter caching & reuse for identical panel config
+        let adapterA = appState.adapter(for: demoPanel)
+        let adapterB = appState.adapter(for: demoPanel)
+        XCTAssertTrue((adapterA as AnyObject) === (adapterB as AnyObject))
+
+        // Changing panel config invalidates cached adapter
+        var modifiedPanel = demoPanel
+        modifiedPanel.baseURL = "https://demo2.local"
+        let adapterC = appState.adapter(for: modifiedPanel)
+        XCTAssertFalse((adapterA as AnyObject) === (adapterC as AnyObject))
+
+        let liveTimestamp = Date(timeIntervalSince1970: 1_760_000_000)
+        let liveNode = MonitoTests.makeNode(
+            id: "\(demoPanel.id.uuidString):demo-ovh",
+            panelID: demoPanel.id,
+            name: "OVH",
+            cpuHistory: [MetricSample(timestamp: liveTimestamp, value: 12.5)]
+        )
+        appState.nodesByPanel[demoPanel.id] = [liveNode]
+
+        // Realtime range returns nil and does not pollute historyCache
+        let realtimeSnap = await appState.loadNodeHistory(node: liveNode, range: .realtime)
+        XCTAssertNil(realtimeSnap)
+        XCTAssertNil(appState.historyCache[liveNode.id]?[.realtime])
+
+        // 6h query populates historyCache without mutating live WS FIFO history
+        let snap6h = await appState.loadNodeHistory(node: liveNode, range: .hours6)
+        XCTAssertNotNil(snap6h)
+        XCTAssertEqual(snap6h?.range, .hours6)
+        XCTAssertFalse(snap6h?.cpuHistory.isEmpty ?? true)
+        XCTAssertFalse(snap6h?.loadHistory.isEmpty ?? true)
+        XCTAssertFalse(snap6h?.pingTasks.isEmpty ?? true)
+        XCTAssertEqual(appState.nodesByPanel[demoPanel.id]?.first?.cpuHistory.count, 1)
+        XCTAssertEqual(appState.nodesByPanel[demoPanel.id]?.first?.cpuHistory.first?.timestamp, liveTimestamp)
+
+        // Cached snapshot is reused while within TTL
+        let cachedSnap6h = await appState.loadNodeHistory(node: liveNode, range: .hours6)
+        XCTAssertEqual(cachedSnap6h?.fetchedAt, snap6h?.fetchedAt)
+
+        // Freshness check respects per-range TTL
+        let staleSnapshot = NodeHistorySnapshot(
+            range: .hours6,
+            fetchedAt: Date().addingTimeInterval(-(MetricTimeRange.hours6.cacheTTL + 5))
+        )
+        XCTAssertFalse(AppState.isHistorySnapshotFresh(staleSnapshot))
+        let freshSnapshot = NodeHistorySnapshot(
+            range: .day30,
+            fetchedAt: Date().addingTimeInterval(-120)
+        )
+        XCTAssertTrue(AppState.isHistorySnapshotFresh(freshSnapshot))
+    }
 }
 
 private final class MockRecoveryAdapter: PanelAdapter, @unchecked Sendable {

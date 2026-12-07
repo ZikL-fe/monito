@@ -95,6 +95,7 @@ public final class AppState: ObservableObject {
             syncNetworkSettings()
             if oldValue.requestTimeoutSeconds != appearance.requestTimeoutSeconds
                 || oldValue.customHeaders != appearance.customHeaders {
+                invalidateAllAdapters()
                 reconnectAllStreams()
             }
         }
@@ -117,6 +118,40 @@ public final class AppState: ObservableObject {
     // Host Key Fingerprint Confirmation
     @Published public var pendingHostKeyChallenge: SSHHostKeyChallenge?
 
+    // Historical Metric Cache (isolated from live WS FIFO histories)
+    @Published public var historyCache: [String: [MetricTimeRange: NodeHistorySnapshot]] = [:]
+    @Published public var historyLoadingKeys: Set<String> = []
+
+    private struct AdapterCacheKey: Equatable {
+        let type: PanelType
+        let baseURL: String
+        let authMode: PanelAuthMode
+        let username: String
+        let allowInsecureTLS: Bool
+        let tempShareToken: String
+        let customHeaders: [CustomHTTPHeader]
+        let sshMetadata: SSHHostMetadata?
+        let requestTimeoutSeconds: Int
+        let globalHeaders: [String: String]
+    }
+
+    private struct ExpiryScheduleSignature: Equatable {
+        struct NodeExpiry: Equatable {
+            let id: String
+            let expiredAt: Date?
+            let autoRenewal: Bool
+            let billingCycleDays: Int
+        }
+        let nodes: [NodeExpiry]
+        let daysBefore: Int
+        let reminderDays: [Int]
+        let timeMinutes: Int
+    }
+
+    private var adapterCache: [UUID: (key: AdapterCacheKey, adapter: any PanelAdapter)] = [:]
+    private var lastWidgetPublishAt: Date = .distantPast
+    private let widgetPublishMinInterval: TimeInterval = 45
+    private var lastExpirySignature: ExpiryScheduleSignature?
     private var streamTasks: [UUID: Task<Void, Never>] = [:]
     private var activeStreamTokens: [UUID: UUID] = [:]
     private var pendingWeightOverrides: [UUID: [String: Int]] = [:]
@@ -151,6 +186,88 @@ public final class AppState: ObservableObject {
             timeoutSeconds: appearance.requestTimeoutSeconds,
             customHeaders: appearance.enabledCustomHeaderDictionary
         )
+    }
+
+    // MARK: - Adapter Cache (URLSession & Capability Reuse)
+
+    private func adapterCacheKey(for panel: PanelConfig) -> AdapterCacheKey {
+        AdapterCacheKey(
+            type: panel.type,
+            baseURL: panel.baseURL,
+            authMode: panel.authMode,
+            username: panel.username,
+            allowInsecureTLS: panel.allowInsecureTLS,
+            tempShareToken: panel.tempShareToken,
+            customHeaders: panel.customHeaders,
+            sshMetadata: panel.sshMetadata,
+            requestTimeoutSeconds: appearance.requestTimeoutSeconds,
+            globalHeaders: appearance.enabledCustomHeaderDictionary
+        )
+    }
+
+    public func adapter(for panel: PanelConfig) -> any PanelAdapter {
+        let key = adapterCacheKey(for: panel)
+        if let existing = adapterCache[panel.id], existing.key == key {
+            return existing.adapter
+        }
+        let created = PanelAdapterFactory.makeAdapter(for: panel)
+        adapterCache[panel.id] = (key, created)
+        return created
+    }
+
+    public func invalidateAdapter(for panelID: UUID) {
+        adapterCache.removeValue(forKey: panelID)
+    }
+
+    public func invalidateAllAdapters() {
+        adapterCache.removeAll()
+    }
+
+    // MARK: - Historical Queries & Isolated Cache
+
+    public static func historyCacheKey(nodeID: String, range: MetricTimeRange) -> String {
+        "\(nodeID)::\(range.rawValue)"
+    }
+
+    public func isLoadingHistory(nodeID: String, range: MetricTimeRange) -> Bool {
+        historyLoadingKeys.contains(Self.historyCacheKey(nodeID: nodeID, range: range))
+    }
+
+    public static func isHistorySnapshotFresh(_ snapshot: NodeHistorySnapshot, now: Date = Date()) -> Bool {
+        guard snapshot.range.cacheTTL > 0 else { return false }
+        return now.timeIntervalSince(snapshot.fetchedAt) < snapshot.range.cacheTTL
+    }
+
+    @discardableResult
+    public func loadNodeHistory(
+        node: ServerNode,
+        range: MetricTimeRange,
+        forceRefresh: Bool = false
+    ) async -> NodeHistorySnapshot? {
+        guard range != .realtime else { return nil }
+
+        if !forceRefresh,
+           let cached = historyCache[node.id]?[range],
+           Self.isHistorySnapshotFresh(cached) {
+            return cached
+        }
+
+        guard let panel = panels.first(where: { $0.id == node.panelId }) else {
+            return historyCache[node.id]?[range]
+        }
+
+        let loadingKey = Self.historyCacheKey(nodeID: node.id, range: range)
+        historyLoadingKeys.insert(loadingKey)
+        defer { historyLoadingKeys.remove(loadingKey) }
+
+        let panelAdapter = adapter(for: panel)
+        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        let targetNode = latestNode(for: node)
+        if let snapshot = try? await panelAdapter.fetchNodeHistory(node: targetNode, range: range, secrets: secrets) {
+            historyCache[node.id, default: [:]][range] = snapshot
+            return snapshot
+        }
+        return historyCache[node.id]?[range]
     }
 
     // MARK: - Derived Properties
@@ -259,11 +376,11 @@ public final class AppState: ObservableObject {
     public func setSortOption(_ option: NodeSortOption) {
         sortOption = option
         saveToDisk()
-        publishWidgetSnapshots()
+        publishWidgetSnapshots(force: true)
     }
 
     public func canSyncOrderRemotely(for panel: PanelConfig) -> Bool {
-        PanelAdapterFactory.makeAdapter(for: panel).supportsServerOrdering
+        adapter(for: panel).supportsServerOrdering
     }
 
     public func nodesForOrdering(panelID: UUID?) -> [ServerNode] {
@@ -352,7 +469,7 @@ public final class AppState: ObservableObject {
             customNodeOrder = nextCustomOrder
             sortOption = .custom
             saveToDisk()
-            publishWidgetSnapshots()
+            publishWidgetSnapshots(force: true)
             return NodeOrderSyncOutcome(
                 syncedPanels: [],
                 localOnlyPanels: [],
@@ -376,12 +493,12 @@ public final class AppState: ObservableObject {
 
         for panelID in panelOrderSequence {
             guard let panel = panels.first(where: { $0.id == panelID }) else { continue }
-            let adapter = PanelAdapterFactory.makeAdapter(for: panel)
-            if adapter.supportsServerOrdering,
+            let panelAdapter = adapter(for: panel)
+            if panelAdapter.supportsServerOrdering,
                let remoteIDs = orderedRemoteIDsByPanel[panelID] {
                 let weights = NodeOrderHelper.sequentialWeights(forRemoteIDs: remoteIDs)
                 if !weights.isEmpty {
-                    syncTargets.append((panel, adapter, weights))
+                    syncTargets.append((panel, panelAdapter, weights))
                 }
             } else {
                 localOnlyPanels.append(panel.name)
@@ -392,7 +509,7 @@ public final class AppState: ObservableObject {
             customNodeOrder = nextCustomOrder
             sortOption = .custom
             saveToDisk()
-            publishWidgetSnapshots()
+            publishWidgetSnapshots(force: true)
             return NodeOrderSyncOutcome(
                 syncedPanels: [],
                 localOnlyPanels: localOnlyPanels,
@@ -453,7 +570,7 @@ public final class AppState: ObservableObject {
             sortOption = .weight
         }
         saveToDisk()
-        publishWidgetSnapshots()
+        publishWidgetSnapshots(force: true)
         return NodeOrderSyncOutcome(
             syncedPanels: syncedPanels,
             localOnlyPanels: localOnlyPanels,
@@ -533,10 +650,10 @@ public final class AppState: ObservableObject {
         guard let panel = panels.first(where: { $0.id == node.panelId }) else {
             return latestNode(for: node)
         }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let panelAdapter = adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         let current = latestNode(for: node)
-        if let fetched = try? await adapter.fetchNodeDetail(node: current, secrets: secrets) {
+        if let fetched = try? await panelAdapter.fetchNodeDetail(node: current, secrets: secrets) {
             applyDetailedNode(fetched, seedHistories: true)
             return latestNode(for: fetched)
         }
@@ -547,9 +664,9 @@ public final class AppState: ObservableObject {
         guard let panel = panels.first(where: { $0.id == node.panelId }) else {
             throw PanelAdapterError.invalidURL
         }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let panelAdapter = adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
-        return try await adapter.fetchProcesses(node: latestNode(for: node), secrets: secrets)
+        return try await panelAdapter.fetchProcesses(node: latestNode(for: node), secrets: secrets)
     }
 
     public func applyLocalNodeBilling(_ billing: BillingAndPlanConfig, for node: ServerNode) {
@@ -560,7 +677,8 @@ public final class AppState: ObservableObject {
         list[idx].billing = billing
         list[idx].tags = billing.extraTags
         nodesByPanel[node.panelId] = list
-        publishWidgetSnapshots()
+        publishWidgetSnapshots(force: true)
+        scheduleExpiryNotificationsIfNeeded()
     }
 
     public static func mergePingTaskLists(
@@ -733,9 +851,9 @@ public final class AppState: ObservableObject {
         case .background:
             lastBackgroundedAt = Date()
         case .active:
-            let wasBackgrounded = lastBackgroundedAt != nil
+            let backgroundDuration = lastBackgroundedAt.map { Date().timeIntervalSince($0) }
             lastBackgroundedAt = nil
-            if wasBackgrounded {
+            if let backgroundDuration, backgroundDuration > 12 {
                 reconnectAllStreams()
             } else {
                 for panel in visiblePanels where streamTasks[panel.id] == nil || connectionStates[panel.id] != .connected {
@@ -765,20 +883,21 @@ public final class AppState: ObservableObject {
     }
 
     public func refreshPanel(_ panel: PanelConfig) async {
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let panelAdapter = adapter(for: panel)
         var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             if panel.authMode == .credentials, (secrets?.sessionCookie ?? "").isEmpty {
-                if let refreshed = try? await adapter.authenticate(secrets: secrets) {
+                if let refreshed = try? await panelAdapter.authenticate(secrets: secrets) {
                     secrets = refreshed
                     try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
                 }
             }
-            let nodes = try await adapter.fetchNodes(secrets: secrets)
+            let nodes = try await panelAdapter.fetchNodes(secrets: secrets)
             nodesByPanel[panel.id] = mergeIncomingNodes(nodes, into: panel.id)
             initialTelemetryPanelIDs.insert(panel.id)
             connectionStates[panel.id] = .connected
-            publishWidgetSnapshots()
+            publishWidgetSnapshots(force: true)
+            scheduleExpiryNotificationsIfNeeded()
         } catch let err as PanelAdapterError {
             switch err {
             case .sessionExpired(let msg), .authenticationRequired(let msg):
@@ -795,30 +914,34 @@ public final class AppState: ObservableObject {
         let streamToken = UUID()
         activeStreamTokens[panel.id] = streamToken
         streamTasks[panel.id]?.cancel()
+        let panelAdapter = adapter(for: panel)
         let task = Task { [weak self] in
             guard let self else { return }
-            let adapter = PanelAdapterFactory.makeAdapter(for: panel)
             var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
-            do {
-                if let refreshed = try await adapter.authenticate(secrets: secrets) {
-                    secrets = refreshed
-                    try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
-                }
-            } catch let err as PanelAdapterError {
-                switch err {
-                case .sessionExpired(let msg), .authenticationRequired(let msg):
-                    if self.activeStreamTokens[panel.id] == streamToken {
-                        self.connectionStates[panel.id] = .expired(msg)
+            // Skip redundant login when sessionCookie is already present (401/403 recovery re-authenticates on demand)
+            let needsInitialAuth = panel.authMode == .credentials && (secrets?.sessionCookie ?? "").isEmpty
+            if needsInitialAuth {
+                do {
+                    if let refreshed = try await panelAdapter.authenticate(secrets: secrets) {
+                        secrets = refreshed
+                        try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
                     }
-                    return
-                default:
-                    break
+                } catch let err as PanelAdapterError {
+                    switch err {
+                    case .sessionExpired(let msg), .authenticationRequired(let msg):
+                        if self.activeStreamTokens[panel.id] == streamToken {
+                            self.connectionStates[panel.id] = .expired(msg)
+                        }
+                        return
+                    default:
+                        break
+                    }
+                } catch {
+                    // Transient error during initial auth — let stream loop retry with backoff
                 }
-            } catch {
-                // Transient error during initial auth — let stream loop retry with backoff
             }
             guard !Task.isCancelled, self.activeStreamTokens[panel.id] == streamToken else { return }
-            await adapter.streamRealtimeUpdates(
+            await panelAdapter.streamRealtimeUpdates(
                 secrets: secrets,
                 onUpdate: { [weak self] nodes in
                     Task { @MainActor in
@@ -826,14 +949,7 @@ public final class AppState: ObservableObject {
                         self.nodesByPanel[panel.id] = self.mergeIncomingNodes(nodes, into: panel.id)
                         self.initialTelemetryPanelIDs.insert(panel.id)
                         self.publishWidgetSnapshots()
-                        if self.appearance.enableExpiryReminders {
-                            Task {
-                                await NotificationService.shared.scheduleExpiryNotifications(
-                                    for: self.allNodes,
-                                    daysBefore: self.appearance.expiryReminderDaysBefore
-                                )
-                            }
-                        }
+                        self.scheduleExpiryNotificationsIfNeeded()
                     }
                 },
                 onStateChange: { [weak self] state in
@@ -847,10 +963,38 @@ public final class AppState: ObservableObject {
         streamTasks[panel.id] = task
     }
 
+    private func scheduleExpiryNotificationsIfNeeded() {
+        guard appearance.enableExpiryReminders else { return }
+        let nodesSnapshot = allNodes
+        let signature = ExpiryScheduleSignature(
+            nodes: nodesSnapshot.map {
+                ExpiryScheduleSignature.NodeExpiry(
+                    id: $0.id,
+                    expiredAt: $0.billing.expiredAt,
+                    autoRenewal: $0.billing.autoRenewal,
+                    billingCycleDays: $0.billing.billingCycleDays
+                )
+            },
+            daysBefore: appearance.expiryReminderDaysBefore,
+            reminderDays: appearance.expiryReminderDays,
+            timeMinutes: appearance.expiryReminderTimeMinutes
+        )
+        guard signature != lastExpirySignature else { return }
+        lastExpirySignature = signature
+        let daysBefore = appearance.expiryReminderDaysBefore
+        Task {
+            await NotificationService.shared.scheduleExpiryNotifications(
+                for: nodesSnapshot,
+                daysBefore: daysBefore
+            )
+        }
+    }
+
     // MARK: - Panel CRUD
 
     public func addOrUpdatePanel(_ panel: PanelConfig, secrets: PanelSecrets?) async {
         PanelCookieJarRegistry.shared.reset(for: panel.id)
+        invalidateAdapter(for: panel.id)
         if let secrets {
             try? await KeychainStore.shared.saveSecrets(secrets, for: panel.id)
         }
@@ -868,16 +1012,19 @@ public final class AppState: ObservableObject {
         pendingWeightOverrides.removeValue(forKey: panelID)
         streamTasks[panelID]?.cancel()
         streamTasks.removeValue(forKey: panelID)
+        invalidateAdapter(for: panelID)
         PanelCookieJarRegistry.shared.reset(for: panelID)
         panels.removeAll { $0.id == panelID }
         nodesByPanel.removeValue(forKey: panelID)
         connectionStates.removeValue(forKey: panelID)
         initialTelemetryPanelIDs.remove(panelID)
         customNodeOrder.removeAll { $0.hasPrefix("\(panelID.uuidString):") }
+        historyCache = historyCache.filter { !$0.key.hasPrefix("\(panelID.uuidString):") }
         if selectedPanelID == panelID { selectedPanelID = nil }
         Task { await KeychainStore.shared.deleteSecrets(for: panelID) }
         saveToDisk()
-        publishWidgetSnapshots()
+        publishWidgetSnapshots(force: true)
+        scheduleExpiryNotificationsIfNeeded()
     }
 
     public func resolveHostKeyChallenge(accepted: Bool) {
@@ -918,9 +1065,9 @@ public final class AppState: ObservableObject {
         guard let panel = panels.first(where: { $0.id == node.panelId }) else {
             throw PanelAdapterError.invalidURL
         }
-        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let panelAdapter = adapter(for: panel)
         let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
-        let transport = try await adapter.createTerminalSession(node: node, reattachID: nil, secrets: secrets)
+        let transport = try await panelAdapter.createTerminalSession(node: node, reattachID: nil, secrets: secrets)
         let container = TerminalSessionContainer(node: node, panel: panel, transport: transport)
         terminalSessions.append(container)
         activeTerminalSessionID = container.id
@@ -1004,6 +1151,7 @@ public final class AppState: ObservableObject {
         self.panels = payload.panels
         self.appearance = payload.appearance
         self.snippets = payload.snippets
+        invalidateAllAdapters()
         syncNetworkSettings()
         if let map = payload.secretsByPanelID {
             for (idStr, sec) in map {
@@ -1089,7 +1237,12 @@ public final class AppState: ObservableObject {
 
     // MARK: - Widget Publishing
 
-    public func publishWidgetSnapshots() {
+    public func publishWidgetSnapshots(force: Bool = false) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastWidgetPublishAt) < widgetPublishMinInterval {
+            return
+        }
+        lastWidgetPublishAt = now
         let sortedForWidgets = Self.sortNodes(allNodes, option: sortOption, customOrder: customNodeOrder)
         let snapshots = sortedForWidgets.prefix(12).map { node in
             WidgetNodeSnapshot(
