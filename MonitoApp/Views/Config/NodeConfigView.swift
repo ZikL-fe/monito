@@ -1,0 +1,325 @@
+import SwiftUI
+
+struct NodeConfigView: View {
+    @EnvironmentObject private var appState: AppState
+    let node: ServerNode
+
+    enum RemarkMode: Int, CaseIterable {
+        case customFields = 0
+        case rawText = 1
+    }
+
+    @State private var remarkMode: RemarkMode = .customFields
+    @State private var startDate: Date = Date()
+    @State private var hasExpiry: Bool = true
+    @State private var expiredAt: Date = Date().addingTimeInterval(86_400 * 30)
+    @State private var autoRenewal: Bool = false
+    @State private var billingCycleDays: Int = 30
+    @State private var priceText: String = "0"
+    @State private var currency: String = "USD"
+
+    // Plan Config
+    @State private var bandwidth: String = ""
+    @State private var trafficQuotaText: String = ""
+    @State private var trafficLimitType: TrafficLimitType = .max
+    @State private var hasPublicIPv4: Bool = true
+    @State private var hasPublicIPv6: Bool = false
+    @State private var routesText: String = ""
+    @State private var extraTagsText: String = ""
+    @State private var rawRemarkText: String = ""
+
+    @State private var isSaving = false
+    @State private var saveFeedback: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                HStack {
+                    Spacer()
+                    Button {
+                        Task { await saveChanges() }
+                    } label: {
+                        Text(isSaving ? "保存中..." : "保存")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .monitoPillGlass()
+                    }
+                    .disabled(isSaving || !node.capabilities.supportsConfigEdit)
+                }
+
+                if let saveFeedback {
+                    Text(saveFeedback)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.green.opacity(0.12), in: Capsule())
+                }
+
+                // Public Remark Mode Selector (Poster 5)
+                HStack {
+                    Text("公开备注")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Picker("公开备注模式", selection: $remarkMode) {
+                        Text("自定义字段").tag(RemarkMode.customFields)
+                        Text("原始文本").tag(RemarkMode.rawText)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                }
+                .padding(16)
+                .monitoCard(cornerRadius: 20, isGlass: appState.appearance.enableLiquidGlass)
+
+                if remarkMode == .rawText {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("原始文本 / JSON")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: $rawRemarkText)
+                            .font(.system(.footnote, design: .monospaced))
+                            .frame(minHeight: 140)
+                    }
+                    .padding(16)
+                    .monitoCard(cornerRadius: 20, isGlass: appState.appearance.enableLiquidGlass)
+                }
+
+                // Billing Info Card (Poster 5)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("账单信息")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    DatePicker("开始时间", selection: $startDate, displayedComponents: .date)
+                        .font(.subheadline)
+
+                    Divider()
+
+                    if hasExpiry {
+                        DatePicker("结束时间", selection: $expiredAt, displayedComponents: .date)
+                            .font(.subheadline)
+                    } else {
+                        HStack {
+                            Text("结束时间").font(.subheadline)
+                            Spacer()
+                            Text("不过期").foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack {
+                        Text("结束时间操作")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("不过期") {
+                            hasExpiry = false
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("清除日期") {
+                            hasExpiry = true
+                            expiredAt = Date().addingTimeInterval(86_400 * 30)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Divider()
+
+                    Toggle("自动续费", isOn: $autoRenewal)
+                        .font(.subheadline)
+
+                    Divider()
+
+                    HStack {
+                        Text("周期").font(.subheadline)
+                        Spacer()
+                        Picker("周期", selection: $billingCycleDays) {
+                            Text("天").tag(1)
+                            Text("月").tag(30)
+                            Text("季").tag(90)
+                            Text("年").tag(365)
+                        }
+                        .pickerStyle(.menu)
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Text("金额快捷")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("免费") { priceText = "0" }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("按量付费") { priceText = "-1" }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+
+                    HStack {
+                        Text("金额").font(.subheadline)
+                        Spacer()
+                        TextField("0.00", text: $priceText)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 90)
+                        Picker("币种", selection: $currency) {
+                            Text("USD").tag("USD")
+                            Text("CNY").tag("CNY")
+                            Text("EUR").tag("EUR")
+                            Text("HKD").tag("HKD")
+                        }
+                        .labelsHidden()
+                    }
+                }
+                .padding(16)
+                .monitoCard(cornerRadius: 22, isGlass: appState.appearance.enableLiquidGlass)
+
+                // Plan Config Card (Poster 5)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("套餐配置")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    configTextField("带宽", placeholder: "如 30Mbps / 1Gbps", text: $bandwidth)
+                    Divider()
+                    configTextField("流量配额 (GB)", placeholder: "如 1000", text: $trafficQuotaText)
+                    Divider()
+                    HStack {
+                        Text("流量类型").font(.subheadline)
+                        Spacer()
+                        Picker("流量类型", selection: $trafficLimitType) {
+                            ForEach(TrafficLimitType.allCases) { t in
+                                Text(t.title).tag(t)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    Divider()
+                    Toggle("公网 IPv4", isOn: $hasPublicIPv4).font(.subheadline)
+                    Divider()
+                    Toggle("公网 IPv6", isOn: $hasPublicIPv6).font(.subheadline)
+                    Divider()
+                    configTextField("网络路由", placeholder: "以英文逗号分隔多个", text: $routesText)
+                    Divider()
+                    configTextField("额外备注", placeholder: "以英文逗号分隔多个", text: $extraTagsText)
+                }
+                .padding(16)
+                .monitoCard(cornerRadius: 22, isGlass: appState.appearance.enableLiquidGlass)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 92)
+        }
+        .onAppear { loadFromNode() }
+    }
+
+    private func configTextField(_ title: String, placeholder: String, text: Binding<String>) -> some View {
+        HStack {
+            Text(title).font(.subheadline)
+            Spacer()
+            TextField(placeholder, text: text)
+                .multilineTextAlignment(.trailing)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func loadFromNode() {
+        let b = node.billing
+        startDate = b.startDate ?? Date()
+        if let exp = b.expiredAt {
+            hasExpiry = true
+            expiredAt = exp
+        } else {
+            hasExpiry = false
+        }
+        autoRenewal = b.autoRenewal
+        billingCycleDays = b.billingCycleDays > 0 ? b.billingCycleDays : 30
+        priceText = String(format: "%.2f", b.price)
+        currency = b.currency.isEmpty ? "USD" : b.currency
+        bandwidth = b.bandwidth
+        if b.trafficLimitBytes > 0 {
+            trafficQuotaText = String(format: "%.0f", Double(b.trafficLimitBytes) / 1_073_741_824.0)
+        }
+        trafficLimitType = b.trafficLimitType
+        hasPublicIPv4 = b.hasPublicIPv4
+        hasPublicIPv6 = b.hasPublicIPv6
+        routesText = b.networkRoutes.joined(separator: ",")
+        extraTagsText = b.extraTags.joined(separator: ",")
+        rawRemarkText = b.publicRemarkRaw
+    }
+
+    private func saveChanges() async {
+        isSaving = true
+        saveFeedback = nil
+        defer { isSaving = false }
+
+        let quotaGB = Double(trafficQuotaText.trimmingCharacters(in: .whitespaces)) ?? 0
+        let quotaBytes = Int64(max(0, quotaGB) * 1_073_741_824.0)
+        let routes = routesText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let tags = extraTagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+
+        var remarkOut = rawRemarkText
+        if remarkMode == .customFields {
+            let dict: [String: Any] = [
+                "bandwidth": bandwidth,
+                "route": routes.joined(separator: ","),
+                "ipv4": hasPublicIPv4,
+                "ipv6": hasPublicIPv6
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: dict),
+               let str = String(data: data, encoding: .utf8) {
+                remarkOut = str
+            }
+        }
+
+        let updatedBilling = BillingAndPlanConfig(
+            startDate: startDate,
+            expiredAt: hasExpiry ? expiredAt : nil,
+            autoRenewal: autoRenewal,
+            billingCycleDays: billingCycleDays,
+            price: Double(priceText) ?? 0,
+            currency: currency,
+            bandwidth: bandwidth,
+            trafficLimitBytes: quotaBytes,
+            trafficLimitType: trafficLimitType,
+            hasPublicIPv4: hasPublicIPv4,
+            hasPublicIPv6: hasPublicIPv6,
+            networkRoutes: routes,
+            extraTags: tags,
+            publicRemarkRaw: remarkOut,
+            adminRemark: node.billing.adminRemark
+        )
+
+        guard let panelIndex = appState.panels.firstIndex(where: { $0.id == node.panelId }) else { return }
+        let panel = appState.panels[panelIndex]
+
+        if panel.type == .ssh {
+            appState.panels[panelIndex].sshMetadata?.expiredAt = updatedBilling.expiredAt
+            appState.panels[panelIndex].sshMetadata?.autoRenewal = updatedBilling.autoRenewal
+            appState.panels[panelIndex].sshMetadata?.renewalCycleDays = updatedBilling.billingCycleDays
+            appState.panels[panelIndex].sshMetadata?.monthlyTrafficQuotaBytes = updatedBilling.trafficLimitBytes
+            appState.panels[panelIndex].sshMetadata?.price = updatedBilling.price
+            appState.panels[panelIndex].sshMetadata?.currency = updatedBilling.currency
+            appState.saveToDisk()
+        }
+
+        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        do {
+            try await adapter.updateNodeConfig(node: node, billing: updatedBilling, secrets: secrets)
+            saveFeedback = "已保存并同步"
+            await appState.refreshPanel(panel)
+        } catch {
+            if panel.type == .ssh {
+                saveFeedback = "已保存到本地 SSH 配置"
+                await appState.refreshPanel(panel)
+            } else {
+                saveFeedback = "保存失败: \(error.localizedDescription)"
+            }
+        }
+    }
+}

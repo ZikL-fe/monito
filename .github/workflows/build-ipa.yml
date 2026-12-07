@@ -1,0 +1,84 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+  release:
+    types: [ published ]
+
+jobs:
+  build-unsigned-ipa:
+    name: Test & Package Unsigned IPA
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          if [ -d "/Applications/Xcode_16.2.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_16.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer
+          fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Resolve Swift Packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project Monito.xcodeproj \
+            -scheme Monito
+
+      - name: Run Unit Tests (iOS Simulator)
+        run: |
+          DEST_ID=$(xcrun simctl list devices available iPhone | grep -E "iPhone [0-9]+" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
+          echo "Using Simulator ID: $DEST_ID"
+          xcodebuild test \
+            -project Monito.xcodeproj \
+            -scheme Monito \
+            -destination "platform=iOS Simulator,id=$DEST_ID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned Release Archive
+        run: |
+          xcodebuild clean archive \
+            -project Monito.xcodeproj \
+            -scheme Monito \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/Monito.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -r build/Monito.xcarchive/Products/Applications/Monito.app build/Payload/
+          cd build
+          zip -r -y Monito-unsigned.ipa Payload
+          ls -lh Monito-unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Monito-unsigned-ipa
+          path: build/Monito-unsigned.ipa
+          retention-days: 30
+
+      - name: Attach IPA to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/Monito-unsigned.ipa

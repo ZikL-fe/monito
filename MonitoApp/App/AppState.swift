@@ -1,0 +1,486 @@
+import Foundation
+import Observation
+import SwiftUI
+import WidgetKit
+
+@MainActor
+public final class TerminalSessionContainer: ObservableObject, Identifiable {
+    public let id: String
+    public let node: ServerNode
+    public let panel: PanelConfig
+    public let transport: TerminalTransportSession
+    @Published public var state: TerminalTransportState = .connecting
+    @Published public var reattachID: String?
+    @Published public var transcriptBuffer = Data()
+    public var onLiveBytes: ((Data) -> Void)?
+
+    public init(node: ServerNode, panel: PanelConfig, transport: TerminalTransportSession) {
+        self.id = transport.sessionID
+        self.node = node
+        self.panel = panel
+        self.transport = transport
+
+        transport.onOutput = { [weak self] data in
+            Task { @MainActor in
+                guard let self else { return }
+                self.transcriptBuffer.append(data)
+                if self.transcriptBuffer.count > 256_000 {
+                    self.transcriptBuffer.removeFirst(self.transcriptBuffer.count - 256_000)
+                }
+                self.onLiveBytes?(data)
+            }
+        }
+        transport.onStateChange = { [weak self] nextState in
+            Task { @MainActor in
+                guard let self else { return }
+                self.state = nextState
+                switch nextState {
+                case .connected(let rid), .suspended(let rid):
+                    if let rid { self.reattachID = rid }
+                default:
+                    break
+                }
+            }
+        }
+    }
+}
+
+public enum NodeSortOption: String, CaseIterable, Identifiable {
+    case weight
+    case name
+    case cpu
+    case memory
+    case expiry
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .weight: return "默认排序"
+        case .name: return "按名称"
+        case .cpu: return "按 CPU 占用"
+        case .memory: return "按内存占用"
+        case .expiry: return "按到期时间"
+        }
+    }
+}
+
+@MainActor
+public final class AppState: ObservableObject {
+    @Published public var panels: [PanelConfig] = []
+    @Published public var selectedPanelID: UUID? // nil = All panels
+    @Published public var nodesByPanel: [UUID: [ServerNode]] = [:]
+    @Published public var connectionStates: [UUID: ConnectionState] = [:]
+    @Published public var appearance: AppearanceSettings = AppearanceSettings()
+    @Published public var snippets: [TerminalSnippet] = TerminalSnippet.defaults
+    @Published public var inbox: [InboxNotification] = []
+    @Published public var webdavTargets: [WebDAVSyncTarget] = []
+
+    // Filters
+    @Published public var searchText: String = ""
+    @Published public var selectedGroup: String = "全部"
+    @Published public var sortOption: NodeSortOption = .weight
+
+    // Terminal Sessions & Floating Pill
+    @Published public var terminalSessions: [TerminalSessionContainer] = []
+    @Published public var activeTerminalSessionID: String?
+    @Published public var isFloatingTerminalPresented: Bool = false
+
+    // Host Key Fingerprint Confirmation
+    @Published public var pendingHostKeyChallenge: SSHHostKeyChallenge?
+
+    private var streamTasks: [UUID: Task<Void, Never>] = [:]
+    private let storageURL: URL
+
+    public init() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        self.storageURL = docs.appendingPathComponent("monito_state_v1.json")
+
+        HostKeyTrustCoordinator.shared.onChallenge = { [weak self] challenge in
+            self?.pendingHostKeyChallenge = challenge
+        }
+
+        loadFromDisk()
+        if panels.isEmpty {
+            let demoPanel = PanelConfig(
+                name: "演示环境 (Komari)",
+                type: .demo,
+                baseURL: "https://demo.komari.local",
+                authMode: .guest
+            )
+            panels = [demoPanel]
+            saveToDisk()
+        }
+        startAllStreams()
+    }
+
+    // MARK: - Derived Properties
+
+    public var visiblePanels: [PanelConfig] {
+        panels.filter(\.isEnabled)
+    }
+
+    public var allNodes: [ServerNode] {
+        let panelIDs: [UUID]
+        if let selectedPanelID {
+            panelIDs = [selectedPanelID]
+        } else {
+            panelIDs = visiblePanels.map(\.id)
+        }
+        return panelIDs.flatMap { nodesByPanel[$0] ?? [] }
+    }
+
+    public var availableGroups: [String] {
+        let groups = Set(allNodes.map(\.group).filter { !$0.isEmpty })
+        return ["全部"] + groups.sorted()
+    }
+
+    public var filteredNodes: [ServerNode] {
+        var list = allNodes
+        if selectedGroup != "全部" {
+            list = list.filter { $0.group == selectedGroup }
+        }
+        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let q = searchText.lowercased()
+            list = list.filter {
+                $0.name.lowercased().contains(q)
+                    || $0.region.lowercased().contains(q)
+                    || $0.group.lowercased().contains(q)
+                    || $0.ipv4.lowercased().contains(q)
+                    || $0.os.lowercased().contains(q)
+            }
+        }
+        switch sortOption {
+        case .weight:
+            return list.sorted { $0.weight < $1.weight }
+        case .name:
+            return list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        case .cpu:
+            return list.sorted { $0.metrics.cpuPercent > $1.metrics.cpuPercent }
+        case .memory:
+            return list.sorted { $0.metrics.ramPercent > $1.metrics.ramPercent }
+        case .expiry:
+            return list.sorted {
+                ($0.billing.remainingDays() ?? Int.max) < ($1.billing.remainingDays() ?? Int.max)
+            }
+        }
+    }
+
+    public var totalDownloadBps: Int64 {
+        allNodes.filter(\.isOnline).reduce(0) { $0 + $1.metrics.netDownBps }
+    }
+
+    public var totalUploadBps: Int64 {
+        allNodes.filter(\.isOnline).reduce(0) { $0 + $1.metrics.netUpBps }
+    }
+
+    public var unreadInboxCount: Int {
+        inbox.filter { !$0.isRead }.count
+    }
+
+    public func latestNode(for node: ServerNode) -> ServerNode {
+        nodesByPanel[node.panelId]?.first(where: { $0.id == node.id }) ?? node
+    }
+
+    // MARK: - Panel Lifecycle & Shared Streams
+
+    public func startAllStreams() {
+        for panel in visiblePanels {
+            startStream(for: panel)
+        }
+    }
+
+    public func restartStream(for panelID: UUID) {
+        streamTasks[panelID]?.cancel()
+        streamTasks.removeValue(forKey: panelID)
+        if let panel = panels.first(where: { $0.id == panelID && $0.isEnabled }) {
+            startStream(for: panel)
+        }
+    }
+
+    public func refreshAllNow() async {
+        for panel in visiblePanels {
+            await refreshPanel(panel)
+        }
+    }
+
+    public func refreshPanel(_ panel: PanelConfig) async {
+        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        do {
+            let nodes = try await adapter.fetchNodes(secrets: secrets)
+            nodesByPanel[panel.id] = nodes
+            connectionStates[panel.id] = .connected
+            publishWidgetSnapshots()
+        } catch let err as PanelAdapterError {
+            switch err {
+            case .sessionExpired(let msg), .authenticationRequired(let msg):
+                connectionStates[panel.id] = .expired(msg)
+            default:
+                connectionStates[panel.id] = .failed(err.localizedDescription)
+            }
+        } catch {
+            connectionStates[panel.id] = .failed(error.localizedDescription)
+        }
+    }
+
+    private func startStream(for panel: PanelConfig) {
+        streamTasks[panel.id]?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+            var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+            if let refreshed = try? await adapter.authenticate(secrets: secrets) {
+                secrets = refreshed
+                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+            }
+            await adapter.streamRealtimeUpdates(
+                secrets: secrets,
+                onUpdate: { [weak self] nodes in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.nodesByPanel[panel.id] = nodes
+                        self.publishWidgetSnapshots()
+                        if self.appearance.enableExpiryReminders {
+                            Task {
+                                await NotificationService.shared.scheduleExpiryNotifications(
+                                    for: self.allNodes,
+                                    daysBefore: self.appearance.expiryReminderDaysBefore
+                                )
+                            }
+                        }
+                    }
+                },
+                onStateChange: { [weak self] state in
+                    Task { @MainActor in
+                        self?.connectionStates[panel.id] = state
+                    }
+                }
+            )
+        }
+        streamTasks[panel.id] = task
+    }
+
+    // MARK: - Panel CRUD
+
+    public func addOrUpdatePanel(_ panel: PanelConfig, secrets: PanelSecrets?) async {
+        if let secrets {
+            try? await KeychainStore.shared.saveSecrets(secrets, for: panel.id)
+        }
+        if let idx = panels.firstIndex(where: { $0.id == panel.id }) {
+            panels[idx] = panel
+        } else {
+            panels.append(panel)
+        }
+        saveToDisk()
+        restartStream(for: panel.id)
+    }
+
+    public func deletePanel(_ panelID: UUID) {
+        streamTasks[panelID]?.cancel()
+        streamTasks.removeValue(forKey: panelID)
+        panels.removeAll { $0.id == panelID }
+        nodesByPanel.removeValue(forKey: panelID)
+        connectionStates.removeValue(forKey: panelID)
+        if selectedPanelID == panelID { selectedPanelID = nil }
+        Task { await KeychainStore.shared.deleteSecrets(for: panelID) }
+        saveToDisk()
+        publishWidgetSnapshots()
+    }
+
+    public func resolveHostKeyChallenge(accepted: Bool) {
+        guard let challenge = pendingHostKeyChallenge else { return }
+        pendingHostKeyChallenge = nil
+        HostKeyTrustCoordinator.shared.resolveChallenge(
+            id: challenge.id,
+            accepted: accepted,
+            panelID: challenge.panelID,
+            fingerprint: challenge.newFingerprintSHA256
+        )
+        if accepted, let idx = panels.firstIndex(where: { $0.id == challenge.panelID }) {
+            panels[idx].sshMetadata?.trustedFingerprintSHA256 = challenge.newFingerprintSHA256
+            saveToDisk()
+        }
+    }
+
+    // MARK: - Terminal Session Management
+
+    public func openOrFocusTerminal(for node: ServerNode, cols: Int = 80, rows: Int = 24) async throws -> TerminalSessionContainer {
+        if let existing = terminalSessions.first(where: { $0.node.id == node.id }) {
+            activeTerminalSessionID = existing.id
+            if case .suspended(let rid) = existing.state {
+                try? await existing.transport.connect(cols: cols, rows: rows)
+                _ = rid
+            }
+            updateLiveActivity()
+            return existing
+        }
+
+        guard let panel = panels.first(where: { $0.id == node.panelId }) else {
+            throw PanelAdapterError.invalidURL
+        }
+        let adapter = PanelAdapterFactory.makeAdapter(for: panel)
+        let secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
+        let transport = try await adapter.createTerminalSession(node: node, reattachID: nil, secrets: secrets)
+        let container = TerminalSessionContainer(node: node, panel: panel, transport: transport)
+        terminalSessions.append(container)
+        activeTerminalSessionID = container.id
+        try await transport.connect(cols: cols, rows: rows)
+        updateLiveActivity()
+        return container
+    }
+
+    public func suspendTerminal(id: String) async {
+        guard let session = terminalSessions.first(where: { $0.id == id }) else { return }
+        await session.transport.suspend()
+        isFloatingTerminalPresented = false
+        updateLiveActivity()
+    }
+
+    public func closeTerminal(id: String) async {
+        if let idx = terminalSessions.firstIndex(where: { $0.id == id }) {
+            let session = terminalSessions[idx]
+            await session.transport.disconnect()
+            terminalSessions.remove(at: idx)
+        }
+        if activeTerminalSessionID == id {
+            activeTerminalSessionID = terminalSessions.first?.id
+        }
+        updateLiveActivity()
+    }
+
+    private func updateLiveActivity() {
+        if let active = terminalSessions.first(where: { $0.id == activeTerminalSessionID }) ?? terminalSessions.first {
+            TerminalLiveActivityManager.shared.startOrUpdate(
+                nodeName: active.node.name,
+                panelName: active.panel.name,
+                statusText: active.state.label,
+                count: terminalSessions.count
+            )
+        } else {
+            TerminalLiveActivityManager.shared.endAll()
+        }
+    }
+
+    // MARK: - Inbox & Sync
+
+    public func appendInboxMessage(title: String, body: String, source: String, nodeID: String? = nil, notify: Bool = true) {
+        let msg = InboxNotification(title: title, body: body, source: source, nodeID: nodeID)
+        inbox.insert(msg, at: 0)
+        saveToDisk()
+        if notify {
+            Task { await NotificationService.shared.sendLocalNotification(title: title, body: body) }
+        }
+    }
+
+    public func buildSyncPayload() async -> SyncSnapshotPayload {
+        var secretsMap: [String: PanelSecrets] = [:]
+        if appearance.includeCredentialsInSync {
+            for p in panels {
+                if let sec = await KeychainStore.shared.loadSecrets(for: p.id) {
+                    secretsMap[p.id.uuidString] = sec
+                }
+            }
+        }
+        return SyncSnapshotPayload(
+            exportedAt: Date(),
+            appVersion: "1.2.4",
+            panels: panels,
+            appearance: appearance,
+            snippets: snippets,
+            secretsByPanelID: appearance.includeCredentialsInSync ? secretsMap : nil
+        )
+    }
+
+    public func applySyncPayload(_ payload: SyncSnapshotPayload) async {
+        self.panels = payload.panels
+        self.appearance = payload.appearance
+        self.snippets = payload.snippets
+        if let map = payload.secretsByPanelID {
+            for (idStr, sec) in map {
+                if let uuid = UUID(uuidString: idStr) {
+                    try? await KeychainStore.shared.saveSecrets(sec, for: uuid)
+                }
+            }
+        }
+        saveToDisk()
+        startAllStreams()
+    }
+
+    // MARK: - Widget Publishing
+
+    public func publishWidgetSnapshots() {
+        let snapshots = allNodes.prefix(12).map { node in
+            WidgetNodeSnapshot(
+                id: node.id,
+                panelId: node.panelId,
+                panelName: node.panelName,
+                panelType: node.panelType,
+                name: node.name,
+                region: node.region,
+                os: node.os,
+                isOnline: node.isOnline,
+                cpuPercent: node.metrics.cpuPercent,
+                ramPercent: node.metrics.ramPercent,
+                diskPercent: node.metrics.diskPercent,
+                netDownBps: node.metrics.netDownBps,
+                netUpBps: node.metrics.netUpBps,
+                latencyMs: node.metrics.latencyMs,
+                uptimeSeconds: node.metrics.uptimeSeconds,
+                updatedAt: node.metrics.updatedAt
+            )
+        }
+        SharedContainer.saveWidgetNodes(snapshots)
+
+        let pingLines = allNodes.flatMap { node in
+            node.pingTasks.map { task in
+                WidgetPingLineSnapshot(
+                    id: "\(node.id):\(task.id)",
+                    nodeName: node.name,
+                    taskName: task.name,
+                    target: task.target,
+                    latestMs: task.latestMs,
+                    avgMs: task.avgMs,
+                    lossPercent: task.lossPercent,
+                    updatedAt: node.metrics.updatedAt
+                )
+            }
+        }
+        SharedContainer.saveWidgetPingLines(Array(pingLines.prefix(12)))
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    // MARK: - Persistence
+
+    private struct DiskSnapshot: Codable {
+        var panels: [PanelConfig]
+        var appearance: AppearanceSettings
+        var snippets: [TerminalSnippet]
+        var inbox: [InboxNotification]
+        var webdavTargets: [WebDAVSyncTarget]
+    }
+
+    public func saveToDisk() {
+        let snap = DiskSnapshot(
+            panels: panels,
+            appearance: appearance,
+            snippets: snippets,
+            inbox: inbox,
+            webdavTargets: webdavTargets
+        )
+        if let data = try? JSONEncoder.prettyISO8601.encode(snap) {
+            try? data.write(to: storageURL, options: .atomic)
+        }
+    }
+
+    private func loadFromDisk() {
+        guard let data = try? Data(contentsOf: storageURL),
+              let snap = try? JSONDecoder.iso8601.decode(DiskSnapshot.self, from: data) else {
+            return
+        }
+        self.panels = snap.panels
+        self.appearance = snap.appearance
+        self.snippets = snap.snippets.isEmpty ? TerminalSnippet.defaults : snap.snippets
+        self.inbox = snap.inbox
+        self.webdavTargets = snap.webdavTargets
+    }
+}
