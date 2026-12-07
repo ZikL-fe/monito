@@ -202,6 +202,20 @@ public final class HostKeyTrustCoordinator: @unchecked Sendable {
         let digest = SHA256.hash(data: rawBytes)
         let fp = "SHA256:" + Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
 
+        return await verifyFingerprint(fp, panelID: panelID, host: host, port: port, attemptID: attemptID)
+    }
+
+    func verifyFingerprint(
+        _ fp: String,
+        panelID: UUID,
+        host: String,
+        port: Int,
+        attemptID: UUID = UUID()
+    ) async -> Bool {
+        if Task.isCancelled || isAttemptCancelled(attemptID) {
+            return false
+        }
+
         let existing = getTrusted(for: panelID.uuidString)
 
         if let existing {

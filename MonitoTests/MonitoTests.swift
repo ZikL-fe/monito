@@ -3,23 +3,25 @@ import XCTest
 
 final class MonitoTests: XCTestCase {
     static func makeNode(
+        id: String = "node-1",
         panelID: UUID,
         name: String,
+        weight: Int = 0,
         metrics: NodeMetrics = .empty,
         cpuHistory: [MetricSample] = [],
         pingTasks: [PingTaskSummary] = []
     ) -> ServerNode {
         ServerNode(
-            id: "node-1",
+            id: id,
             panelId: panelID,
             panelType: .komari,
             panelName: "Test",
-            remoteID: "node-1",
+            remoteID: id,
             name: name,
             region: "JP",
             group: "",
             tags: [],
-            weight: 0,
+            weight: weight,
             isOnline: true,
             isHidden: false,
             cpuName: "",
@@ -603,6 +605,300 @@ final class MonitoTests: XCTestCase {
         XCTAssertTrue(states.contains(.reconnecting))
         XCTAssertTrue(states.contains(.connected))
         XCTAssertEqual(batches.first?.first?.name, "Recovered-Node")
+    }
+
+    func testTrafficQuotaMetricsThresholdsAndOverage() {
+        func makeQuota(up: Int64, down: Int64, limit: Int64, type: TrafficLimitType = .sum) -> TrafficQuotaMetrics {
+            var metrics = NodeMetrics.empty
+            metrics.totalUpBytes = up
+            metrics.totalDownBytes = down
+            var billing = BillingAndPlanConfig()
+            billing.trafficLimitBytes = limit
+            billing.trafficLimitType = type
+            return TrafficQuotaMetrics(metrics: metrics, billing: billing)
+        }
+
+        // < 75%: normal
+        let normal = makeQuota(up: 300, down: 449, limit: 1000)
+        XCTAssertEqual(normal.status, .normal)
+        XCTAssertNil(normal.statusBadgeTitle)
+        XCTAssertFalse(normal.isExceeded)
+        XCTAssertEqual(normal.usedBytes, 749)
+        XCTAssertEqual(normal.overageBytes, 0)
+        XCTAssertEqual(normal.clampedProgress, 0.749, accuracy: 0.0001)
+        XCTAssertEqual(normal.percentText, "74.9%")
+
+        // 75..<90%: warning
+        let warningLow = makeQuota(up: 500, down: 250, limit: 1000)
+        XCTAssertEqual(warningLow.status, .warning)
+        XCTAssertEqual(warningLow.statusBadgeTitle, "接近上限")
+        XCTAssertFalse(warningLow.isExceeded)
+        XCTAssertEqual(warningLow.clampedProgress, 0.75, accuracy: 0.0001)
+
+        let warningHigh = makeQuota(up: 500, down: 399, limit: 1000)
+        XCTAssertEqual(warningHigh.status, .warning)
+        XCTAssertFalse(warningHigh.isExceeded)
+
+        // >= 90% and <= 100%: critical
+        let critical90 = makeQuota(up: 500, down: 400, limit: 1000)
+        XCTAssertEqual(critical90.status, .critical)
+        XCTAssertEqual(critical90.statusBadgeTitle, "即将耗尽")
+        XCTAssertFalse(critical90.isExceeded)
+        XCTAssertEqual(critical90.clampedProgress, 0.9, accuracy: 0.0001)
+
+        let exact100 = makeQuota(up: 500, down: 500, limit: 1000)
+        XCTAssertEqual(exact100.status, .critical)
+        XCTAssertFalse(exact100.isExceeded)
+        XCTAssertEqual(exact100.clampedProgress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(exact100.overageBytes, 0)
+
+        // > 100%: exceeded overage, clampedProgress pinned to 1.0
+        let exceeded = makeQuota(up: 800, down: 500, limit: 1000)
+        XCTAssertEqual(exceeded.status, .exceeded)
+        XCTAssertEqual(exceeded.statusBadgeTitle, "已超额")
+        XCTAssertTrue(exceeded.isExceeded)
+        XCTAssertEqual(exceeded.usedBytes, 1300)
+        XCTAssertEqual(exceeded.overageBytes, 300)
+        XCTAssertEqual(exceeded.clampedProgress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(exceeded.percent, 130.0, accuracy: 0.0001)
+        XCTAssertEqual(exceeded.percentText, "130.0%")
+
+        // .max limit type uses max(up, down)
+        let maxMode = makeQuota(up: 600, down: 800, limit: 1000, type: .max)
+        XCTAssertEqual(maxMode.usedBytes, 800)
+        XCTAssertEqual(maxMode.status, .warning)
+    }
+
+    @MainActor
+    func testNodeOrderingKomariPayloadAndMergedCustomOrder() {
+        let weights = NodeOrderHelper.sequentialWeights(forRemoteIDs: [" u2 ", "u1", "u2", "", "u3"])
+        XCTAssertEqual(weights, ["u2": 0, "u1": 1, "u3": 2])
+
+        let payload = KomariAdapter.buildClientOrderPayload(orderedRemoteIDs: ["uuid-b", "uuid-a", "uuid-c"])
+        XCTAssertEqual(payload, ["uuid-b": 0, "uuid-a": 1, "uuid-c": 2])
+
+        let panelID = UUID()
+        let nodeA = MonitoTests.makeNode(id: "p:a", panelID: panelID, name: "Alpha", weight: 10)
+        let nodeB = MonitoTests.makeNode(id: "p:b", panelID: panelID, name: "Beta", weight: 2)
+        let nodeC = MonitoTests.makeNode(id: "p:c", panelID: panelID, name: "Gamma", weight: 2)
+        let nodeD = MonitoTests.makeNode(id: "p:d", panelID: panelID, name: "Delta", weight: 5)
+
+        let byWeight = NodeOrderHelper.sortByWeight([nodeA, nodeC, nodeB, nodeD])
+        XCTAssertEqual(byWeight.map(\.id), ["p:b", "p:c", "p:d", "p:a"])
+
+        let sortedWeightOption = AppState.sortNodes([nodeA, nodeC, nodeB, nodeD], option: .weight, customOrder: [])
+        XCTAssertEqual(sortedWeightOption.map(\.id), ["p:b", "p:c", "p:d", "p:a"])
+
+        let sortedCustom = AppState.sortNodes(
+            [nodeA, nodeB, nodeC, nodeD],
+            option: .custom,
+            customOrder: ["p:d", "p:a"]
+        )
+        XCTAssertEqual(sortedCustom.map(\.id), ["p:d", "p:a", "p:b", "p:c"])
+
+        let merged = AppState.mergedCustomOrder(
+            existing: ["p1:a", "p2:x", "p1:b", "p2:y"],
+            reorderedIDs: ["p1:b", "p1:a"],
+            scopeNodeIDs: ["p1:a", "p1:b"],
+            allCurrentIDs: ["p1:a", "p2:x", "p1:b", "p2:y", "p3:z"]
+        )
+        XCTAssertEqual(merged, ["p1:b", "p2:x", "p1:a", "p2:y", "p3:z"])
+    }
+
+    func testSSHTerminalSessionLifecycleAndCancelStateMachine() async {
+        XCTAssertEqual(SSHSessionLifecyclePhase.idle, .idle)
+        XCTAssertNotEqual(SSHSessionLifecyclePhase.connecting, .connected)
+        XCTAssertNotEqual(SSHSessionLifecyclePhase.suspended, .closed)
+        XCTAssertNotEqual(SSHSessionLifecyclePhase.closed, .failed)
+
+        let sshPanel = PanelConfig(
+            name: "SSH-Test",
+            type: .ssh,
+            baseURL: "",
+            sshMetadata: SSHHostMetadata(host: "127.0.0.1", port: 22, username: "root")
+        )
+        let session = SSHTerminalSession(panel: sshPanel, secrets: nil)
+        XCTAssertEqual(session.lifecyclePhase, .idle)
+
+        actor EventRecorder {
+            var states: [TerminalTransportState] = []
+            func append(_ state: TerminalTransportState) { states.append(state) }
+            func all() -> [TerminalTransportState] { states }
+        }
+        let recorder = EventRecorder()
+        session.onStateChange = { state in
+            Task { await recorder.append(state) }
+        }
+
+        // Suspending while idle must not enter .suspended
+        await session.suspend()
+        XCTAssertEqual(session.lifecyclePhase, .idle)
+
+        // First disconnect moves to .closed and emits .closed once; second disconnect is idempotent
+        await session.disconnect()
+        await session.disconnect()
+        XCTAssertEqual(session.lifecyclePhase, .closed)
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let recordedStates = await recorder.all()
+        let closedCount = recordedStates.filter {
+            if case .closed = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(closedCount, 1)
+
+        // Attempting to connect after closed rejects immediately with CancellationError
+        do {
+            try await session.connect(cols: 80, rows: 24)
+            XCTFail("Expected CancellationError when connecting a closed SSHTerminalSession")
+        } catch is CancellationError {
+            XCTAssertEqual(session.lifecyclePhase, .closed)
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+    }
+
+    func testHostKeyTrustCoordinatorCancelChallengesByAttemptID() async {
+        let coordinator = HostKeyTrustCoordinator.shared
+        defer { coordinator.onChallenge = nil }
+
+        actor ChallengeBox {
+            var received: [SSHHostKeyChallenge] = []
+            private var waiters: [CheckedContinuation<SSHHostKeyChallenge, Never>] = []
+
+            func push(_ challenge: SSHHostKeyChallenge) {
+                if !waiters.isEmpty {
+                    let waiter = waiters.removeFirst()
+                    waiter.resume(returning: challenge)
+                } else {
+                    received.append(challenge)
+                }
+            }
+
+            func nextChallenge() async -> SSHHostKeyChallenge {
+                if !received.isEmpty {
+                    return received.removeFirst()
+                }
+                return await withCheckedContinuation { cont in
+                    waiters.append(cont)
+                }
+            }
+        }
+
+        let box = ChallengeBox()
+        coordinator.onChallenge = { challenge in
+            Task { await box.push(challenge) }
+        }
+
+        let attemptA = UUID()
+        let attemptB = UUID()
+        let panelA = UUID()
+        let panelB = UUID()
+
+        let taskA = Task {
+            await coordinator.verifyFingerprint(
+                "SHA256:test-fp-A",
+                panelID: panelA,
+                host: "10.0.0.1",
+                port: 22,
+                attemptID: attemptA
+            )
+        }
+        let challengeA = await box.nextChallenge()
+        XCTAssertEqual(challengeA.panelID, panelA)
+
+        // Queue a second challenge while challengeA is active
+        let taskB = Task {
+            await coordinator.verifyFingerprint(
+                "SHA256:test-fp-B",
+                panelID: panelB,
+                host: "10.0.0.2",
+                port: 22,
+                attemptID: attemptB
+            )
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Cancelling attemptA resolves taskA as false and advances queue to challengeB
+        coordinator.cancelChallenges(forAttemptID: attemptA)
+        let resultA = await taskA.value
+        XCTAssertFalse(resultA)
+
+        let challengeB = await box.nextChallenge()
+        XCTAssertEqual(challengeB.panelID, panelB)
+        coordinator.resolveChallenge(
+            id: challengeB.id,
+            accepted: true,
+            panelID: panelB,
+            fingerprint: challengeB.newFingerprintSHA256
+        )
+        let resultB = await taskB.value
+        XCTAssertTrue(resultB)
+
+        // Pre-cancelled attemptID immediately rejects without prompting, until cleared
+        let attemptC = UUID()
+        let panelC = UUID()
+        coordinator.cancelChallenges(forAttemptID: attemptC)
+        let preCancelled = await coordinator.verifyFingerprint(
+            "SHA256:test-fp-C",
+            panelID: panelC,
+            host: "10.0.0.3",
+            port: 22,
+            attemptID: attemptC
+        )
+        XCTAssertFalse(preCancelled)
+
+        coordinator.clearAttemptCancellation(attemptC)
+        let taskC = Task {
+            await coordinator.verifyFingerprint(
+                "SHA256:test-fp-C",
+                panelID: panelC,
+                host: "10.0.0.3",
+                port: 22,
+                attemptID: attemptC
+            )
+        }
+        let challengeC = await box.nextChallenge()
+        coordinator.resolveChallenge(
+            id: challengeC.id,
+            accepted: false,
+            panelID: panelC,
+            fingerprint: challengeC.newFingerprintSHA256
+        )
+        let resultC = await taskC.value
+        XCTAssertFalse(resultC)
+    }
+
+    func testRealOSAndFlagIconCatalogResolution() {
+        // OS catalog resolution
+        XCTAssertEqual(RealOSIconCatalog.resolve(osName: "Debian GNU/Linux 12", osKind: .linux)?.assetName, "os_debian")
+        XCTAssertEqual(RealOSIconCatalog.resolve(osName: "Ubuntu 24.04 LTS", osKind: .linux)?.assetName, "os_ubuntu")
+        XCTAssertEqual(RealOSIconCatalog.resolve(osName: "Proxmox VE 8.2", osKind: .linux)?.assetName, "os_proxmox")
+
+        let macOS = RealOSIconCatalog.resolve(osName: "Darwin 24.0.0", osKind: .macos)
+        XCTAssertEqual(macOS?.assetName, "os_macos")
+        XCTAssertEqual(macOS?.isTemplate, true)
+
+        XCTAssertEqual(RealOSIconCatalog.resolve(osName: "Windows Server 2022", osKind: .windows)?.assetName, "os_windows")
+        XCTAssertEqual(RealOSIconCatalog.resolve(osName: "", osKind: .bsd)?.assetName, "os_bsd")
+        XCTAssertNil(RealOSIconCatalog.resolve(osName: "", osKind: .unknown))
+
+        // Flag catalog region normalization
+        XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("🇭🇰"), "hk")
+        XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("UK"), "gb")
+        XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("新加坡"), "sg")
+        XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("us-west"), "us")
+        XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("gb_sct"), "gb-sct")
+        XCTAssertEqual(RealFlagIconCatalog.normalizeRegionCode("  JP  "), "jp")
+        XCTAssertNil(RealFlagIconCatalog.normalizeRegionCode(""))
+        XCTAssertNil(RealFlagIconCatalog.normalizeRegionCode("unknown-region"))
+
+        // Flag asset names & fallback between square and circle catalogs
+        XCTAssertEqual(RealFlagIconCatalog.assetName(for: "🇭🇰", style: .square), "flag_sq_hk")
+        XCTAssertEqual(RealFlagIconCatalog.assetName(for: "🇭🇰", style: .circle), "flag_ci_hk")
+        XCTAssertEqual(RealFlagIconCatalog.assetName(for: "UK", style: .square), "flag_sq_gb")
+        XCTAssertEqual(RealFlagIconCatalog.assetName(for: "ac", style: .square), "flag_ci_ac")
+        XCTAssertNil(RealFlagIconCatalog.assetName(for: "mars-1", style: .circle))
     }
 }
 
