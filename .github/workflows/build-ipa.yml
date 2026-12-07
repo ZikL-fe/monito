@@ -26,7 +26,7 @@ concurrency:
 jobs:
   build-unsigned-ipa:
     name: Build Unsigned iOS IPA
-    runs-on: macos-26
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
@@ -68,10 +68,10 @@ jobs:
           path: |
             .spm-cache
             build/DerivedData
-          key: ${{ runner.os }}-ios26-xcode26-${{ hashFiles('project.yml') }}-${{ hashFiles('**/*.swift') }}
+          key: ${{ runner.os }}-macos15-xcode16-${{ hashFiles('project.yml') }}-${{ hashFiles('**/*.swift') }}
           restore-keys: |
-            ${{ runner.os }}-ios26-xcode26-${{ hashFiles('project.yml') }}-
-            ${{ runner.os }}-ios26-xcode26-
+            ${{ runner.os }}-macos15-xcode16-${{ hashFiles('project.yml') }}-
+            ${{ runner.os }}-macos15-xcode16-
 
       - name: Resolve Swift Packages
         run: |
