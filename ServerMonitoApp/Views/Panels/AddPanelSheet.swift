@@ -34,6 +34,12 @@ struct AddPanelSheet: View {
     @State private var sshRenewalDays: Int = 30
     @State private var sshQuotaGB: String = ""
 
+    @State private var draftPanelID: UUID = UUID()
+    @State private var cfCookies: String?
+    @State private var cfUserAgent: String?
+    @State private var cfClearedHost: String?
+    @State private var pendingCFChallengeURL: URL?
+    @State private var isShowingCFChallenge = false
     @State private var isShowingKeyImporter = false
     @State private var testStatusMessage: String?
     @State private var isTesting = false
@@ -88,6 +94,14 @@ struct AddPanelSheet: View {
                         Text(testStatusMessage)
                             .font(.caption)
                             .foregroundStyle(testStatusMessage.contains("成功") ? .green : .orange)
+                        if pendingCFChallengeURL != nil {
+                            Button {
+                                isShowingCFChallenge = true
+                            } label: {
+                                Label("手动点击 Cloudflare 盾牌验证", systemImage: "shield.lefthalf.filled")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                     }
                 }
 
@@ -102,6 +116,24 @@ struct AddPanelSheet: View {
                         }
                     }
                     .disabled(isTesting)
+
+                    if selectedType != .ssh && selectedType != .demo && !PanelConfig.normalizeBaseURL(baseURL).isEmpty {
+                        Button {
+                            if let u = URL(string: PanelConfig.normalizeBaseURL(baseURL)) {
+                                pendingCFChallengeURL = u
+                                isShowingCFChallenge = true
+                            }
+                        } label: {
+                            HStack {
+                                Label(
+                                    (cfCookies?.isEmpty == false) ? "重新过 Cloudflare 盾（已获取凭证）" : "站点有 CF 盾？手动点击过盾验证",
+                                    systemImage: "shield.lefthalf.filled"
+                                )
+                                .foregroundStyle(.orange)
+                            }
+                        }
+                        .disabled(isTesting)
+                    }
                 }
             }
             .navigationTitle(editingPanel == nil ? "添加监控数据源" : "编辑数据源")
@@ -127,11 +159,41 @@ struct AddPanelSheet: View {
                     }
                 }
             }
+            .sheet(isPresented: $isShowingCFChallenge) {
+                if let cfURL = pendingCFChallengeURL ?? URL(string: PanelConfig.normalizeBaseURL(baseURL)) {
+                    CloudflareChallengeSheet(
+                        panelName: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selectedType.displayName : name,
+                        targetURL: cfURL,
+                        allowInsecureTLS: allowInsecureTLS
+                    ) { result in
+                        cfCookies = result.cookieHeader
+                        cfUserAgent = result.userAgent
+                        cfClearedHost = URL(string: PanelConfig.normalizeBaseURL(baseURL))?.host?.lowercased()
+                        PanelCookieJarRegistry.shared.storeCloudflareClearance(
+                            cookies: result.cookies,
+                            userAgent: result.userAgent,
+                            for: draftPanelID
+                        )
+                        pendingCFChallengeURL = nil
+                        Task { await testConnection() }
+                    }
+                }
+            }
             .onAppear { loadExisting() }
             .onChange(of: selectedType) { _, newType in
                 let modes = supportedAuthModes(for: newType)
                 if !modes.contains(authMode), let fallback = modes.first {
                     authMode = fallback
+                }
+            }
+            .onChange(of: baseURL) { _, newValue in
+                let newHost = URL(string: PanelConfig.normalizeBaseURL(newValue))?.host?.lowercased()
+                if let clearedHost = cfClearedHost, newHost != clearedHost {
+                    cfCookies = nil
+                    cfUserAgent = nil
+                    cfClearedHost = nil
+                    pendingCFChallengeURL = nil
+                    PanelCookieJarRegistry.shared.reset(for: draftPanelID)
                 }
             }
         }
@@ -307,7 +369,7 @@ struct AddPanelSheet: View {
         }
 
         let panel = PanelConfig(
-            id: editingPanel?.id ?? UUID(),
+            id: editingPanel?.id ?? draftPanelID,
             name: finalName,
             type: selectedType,
             baseURL: baseURL,
@@ -326,7 +388,9 @@ struct AddPanelSheet: View {
             sessionCookie: nil,
             privateKeyPEM: sshPrivateKeyPEM.isEmpty ? nil : sshPrivateKeyPEM,
             privateKeyPassphrase: sshKeyPassphrase.isEmpty ? nil : sshKeyPassphrase,
-            twoFactorSecret: twoFactorCode.isEmpty ? nil : twoFactorCode
+            twoFactorSecret: twoFactorCode.isEmpty ? nil : twoFactorCode,
+            cfCookies: cfCookies,
+            cfUserAgent: cfUserAgent
         )
         return (panel, secrets)
     }
@@ -334,6 +398,7 @@ struct AddPanelSheet: View {
     private func testConnection() async {
         isTesting = true
         testStatusMessage = nil
+        pendingCFChallengeURL = nil
         defer { isTesting = false }
         let (panel, secrets) = buildPanelAndSecrets()
         let adapter = PanelAdapterFactory.makeAdapter(for: panel)
@@ -341,6 +406,9 @@ struct AddPanelSheet: View {
             let authedSecrets = try await adapter.authenticate(secrets: secrets)
             let nodes = try await adapter.fetchNodes(secrets: authedSecrets)
             testStatusMessage = "连接成功！共发现 \(nodes.count) 个节点。"
+        } catch PanelAdapterError.cloudflareChallenge(let challengeURL, let msg) {
+            pendingCFChallengeURL = URL(string: panel.normalizedBaseURL) ?? challengeURL
+            testStatusMessage = "\(msg)。请点击下方按钮手动完成验证。"
         } catch {
             testStatusMessage = "连接失败：\(error.localizedDescription)"
         }
@@ -354,6 +422,7 @@ struct AddPanelSheet: View {
 
     private func loadExisting() {
         guard let p = editingPanel else { return }
+        draftPanelID = p.id
         selectedType = p.type
         name = p.name
         baseURL = p.baseURL
@@ -383,6 +452,11 @@ struct AddPanelSheet: View {
                 apiKey = sec.apiKey ?? ""
                 sshPrivateKeyPEM = sec.privateKeyPEM ?? ""
                 sshKeyPassphrase = sec.privateKeyPassphrase ?? ""
+                cfCookies = sec.cfCookies
+                cfUserAgent = sec.cfUserAgent
+                if (sec.cfCookies?.isEmpty == false) || (sec.cfUserAgent?.isEmpty == false) {
+                    cfClearedHost = URL(string: p.normalizedBaseURL)?.host?.lowercased()
+                }
             }
         }
     }

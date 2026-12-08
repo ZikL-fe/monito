@@ -25,6 +25,7 @@ public enum ConnectionState: Equatable, Sendable {
     case connecting
     case connected
     case reconnecting
+    case cloudflareChallenge(URL, String)
     case expired(String)
     case failed(String)
 
@@ -34,6 +35,7 @@ public enum ConnectionState: Equatable, Sendable {
         case .connecting: return "连接中"
         case .connected: return "实时在线"
         case .reconnecting: return "重连中"
+        case .cloudflareChallenge: return "需要过盾验证"
         case .expired: return "会话已过期"
         case .failed: return "连接失败"
         }
@@ -41,9 +43,14 @@ public enum ConnectionState: Equatable, Sendable {
 
     public var isExpiredOrFailed: Bool {
         switch self {
-        case .expired, .failed: return true
+        case .cloudflareChallenge, .expired, .failed: return true
         default: return false
         }
+    }
+
+    public var isCloudflareChallenge: Bool {
+        if case .cloudflareChallenge = self { return true }
+        return false
     }
 }
 
@@ -292,6 +299,8 @@ public struct PanelSecrets: Codable, Sendable {
     public var privateKeyPEM: String?
     public var privateKeyPassphrase: String?
     public var twoFactorSecret: String?
+    public var cfCookies: String?
+    public var cfUserAgent: String?
 
     public init(
         password: String? = nil,
@@ -299,7 +308,9 @@ public struct PanelSecrets: Codable, Sendable {
         sessionCookie: String? = nil,
         privateKeyPEM: String? = nil,
         privateKeyPassphrase: String? = nil,
-        twoFactorSecret: String? = nil
+        twoFactorSecret: String? = nil,
+        cfCookies: String? = nil,
+        cfUserAgent: String? = nil
     ) {
         self.password = password
         self.apiKey = apiKey
@@ -307,5 +318,12 @@ public struct PanelSecrets: Codable, Sendable {
         self.privateKeyPEM = privateKeyPEM
         self.privateKeyPassphrase = privateKeyPassphrase
         self.twoFactorSecret = twoFactorSecret
+        self.cfCookies = cfCookies
+        self.cfUserAgent = cfUserAgent
+    }
+
+    public var cloudflareOnly: PanelSecrets? {
+        guard (cfCookies?.isEmpty == false) || (cfUserAgent?.isEmpty == false) else { return nil }
+        return PanelSecrets(cfCookies: cfCookies, cfUserAgent: cfUserAgent)
     }
 }

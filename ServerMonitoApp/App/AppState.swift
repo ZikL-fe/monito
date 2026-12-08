@@ -843,6 +843,9 @@ public final class AppState: ObservableObject {
 
     public func ensureStreamRunning(for panelID: UUID) {
         guard let panel = panels.first(where: { $0.id == panelID && $0.isEnabled }) else { return }
+        if connectionStates[panelID]?.isCloudflareChallenge == true {
+            return
+        }
         if streamTasks[panelID] == nil || connectionStates[panelID]?.isExpiredOrFailed == true {
             startStream(for: panel)
         }
@@ -856,9 +859,13 @@ public final class AppState: ObservableObject {
             let backgroundDuration = lastBackgroundedAt.map { Date().timeIntervalSince($0) }
             lastBackgroundedAt = nil
             if let backgroundDuration, backgroundDuration > 12 {
-                reconnectAllStreams()
+                for panel in visiblePanels where connectionStates[panel.id]?.isCloudflareChallenge != true {
+                    startStream(for: panel)
+                }
             } else {
-                for panel in visiblePanels where streamTasks[panel.id] == nil || connectionStates[panel.id] != .connected {
+                for panel in visiblePanels
+                where (streamTasks[panel.id] == nil || connectionStates[panel.id] != .connected)
+                    && connectionStates[panel.id]?.isCloudflareChallenge != true {
                     startStream(for: panel)
                 }
             }
@@ -904,9 +911,17 @@ public final class AppState: ObservableObject {
         var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
             if needsInitialAuthentication(for: panel, secrets: secrets) {
-                if let refreshed = try? await panelAdapter.authenticate(secrets: secrets) {
-                    secrets = refreshed
-                    try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                do {
+                    if let refreshed = try await panelAdapter.authenticate(secrets: secrets) {
+                        secrets = refreshed
+                        try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                    }
+                } catch let err as PanelAdapterError {
+                    if case .cloudflareChallenge = err {
+                        throw err
+                    }
+                } catch {
+                    // Let fetchNodes attempt or surface error
                 }
             }
             let nodes = try await panelAdapter.fetchNodes(secrets: secrets)
@@ -917,6 +932,8 @@ public final class AppState: ObservableObject {
             scheduleExpiryNotificationsIfNeeded()
         } catch let err as PanelAdapterError {
             switch err {
+            case .cloudflareChallenge(let challengeURL, let msg):
+                connectionStates[panel.id] = .cloudflareChallenge(challengeURL, msg)
             case .sessionExpired(let msg), .authenticationRequired(let msg):
                 connectionStates[panel.id] = .expired(msg)
             default:
@@ -945,6 +962,11 @@ public final class AppState: ObservableObject {
                     }
                 } catch let err as PanelAdapterError {
                     switch err {
+                    case .cloudflareChallenge(let challengeURL, let msg):
+                        if self.activeStreamTokens[panel.id] == streamToken {
+                            self.connectionStates[panel.id] = .cloudflareChallenge(challengeURL, msg)
+                        }
+                        return
                     case .sessionExpired(let msg), .authenticationRequired(let msg):
                         if self.activeStreamTokens[panel.id] == streamToken {
                             self.connectionStates[panel.id] = .expired(msg)
@@ -1007,10 +1029,35 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public func applyCloudflareClearance(_ result: CloudflareClearanceResult, for panelID: UUID) async {
+        PanelCookieJarRegistry.shared.storeCloudflareClearance(
+            cookies: result.cookies,
+            userAgent: result.userAgent,
+            for: panelID
+        )
+        var secrets = await KeychainStore.shared.loadSecrets(for: panelID) ?? PanelSecrets()
+        if !result.cookieHeader.isEmpty {
+            secrets.cfCookies = result.cookieHeader
+        }
+        if let ua = result.userAgent, !ua.isEmpty {
+            secrets.cfUserAgent = ua
+        }
+        try? await KeychainStore.shared.saveSecrets(secrets, for: panelID)
+        connectionStates[panelID] = .connecting
+        restartStream(for: panelID)
+    }
+
     // MARK: - Panel CRUD
 
     public func addOrUpdatePanel(_ panel: PanelConfig, secrets: PanelSecrets?) async {
-        PanelCookieJarRegistry.shared.reset(for: panel.id)
+        let existingHost = panels.first(where: { $0.id == panel.id })
+            .flatMap { URL(string: $0.normalizedBaseURL)?.host?.lowercased() }
+        let newHost = URL(string: panel.normalizedBaseURL)?.host?.lowercased()
+        let preserveCF = (existingHost == nil || existingHost == newHost) || (secrets?.cfCookies?.isEmpty == false)
+        PanelCookieJarRegistry.shared.reset(for: panel.id, preservingCloudflare: preserveCF)
+        if let ua = secrets?.cfUserAgent, !ua.isEmpty {
+            PanelCookieJarRegistry.shared.storeCloudflareClearance(cookies: [], userAgent: ua, for: panel.id)
+        }
         invalidateAdapter(for: panel.id)
         if let secrets {
             try? await KeychainStore.shared.saveSecrets(secrets, for: panel.id)

@@ -1664,6 +1664,162 @@ final class ServerMonitoTests: XCTestCase {
         XCTAssertEqual(node.metrics.uptimeSeconds, 43200)
         XCTAssertTrue(node.capabilities.supportsConfigEdit)
     }
+
+    func testNezhaV1ClockSkewRFC3339NanoAndWebSocketServerNow() throws {
+        let v1Panel = PanelConfig(name: "NezhaV1", type: .nezhaV1, baseURL: "https://nz1.example.com", authMode: .guest)
+        // Server clock is 2 hours ahead of client clock
+        let serverNowMs: Int64 = 1_760_007_200_500 // 2025-10-09T10:53:20.500Z
+        let payload: [String: Any] = [
+            "now": serverNowMs,
+            "servers": [
+                [
+                    "id": 11,
+                    "name": "Skewed-Online",
+                    "last_active": "2025-10-09T18:53:15.123456789+08:00", // 5.37s before serverNow, 9-digit Go RFC3339Nano
+                    "state": ["cpu": 12.0, "uptime": 3600]
+                ],
+                [
+                    "id": 12,
+                    "name": "ZeroTime-Offline",
+                    "last_active": "0001-01-01T00:00:00Z",
+                    "state": ["cpu": 0.0, "uptime": 0]
+                ],
+                [
+                    "id": 13,
+                    "name": "Stale-Offline",
+                    "last_active": "2025-10-09T10:50:00Z",
+                    "state": ["cpu": 0.0, "uptime": 99999]
+                ]
+            ]
+        ]
+        let rawData = try JSONSerialization.data(withJSONObject: payload)
+        let snapshot = try XCTUnwrap(NezhaAdapter.parseWebSocketSnapshot(rawData))
+        let serverNow = try XCTUnwrap(snapshot.serverNow)
+        XCTAssertEqual(serverNow.timeIntervalSince1970, Double(serverNowMs) / 1000.0, accuracy: 0.01)
+
+        let nodes = snapshot.servers.map {
+            NezhaAdapter.mapNezhaV1Node($0, panel: v1Panel, groupMap: [:], now: serverNow)
+        }
+        XCTAssertEqual(nodes.count, 3)
+        XCTAssertTrue(nodes[0].isOnline)
+        XCTAssertFalse(nodes[1].isOnline)
+        XCTAssertFalse(nodes[2].isOnline)
+
+        // Fallback when a fork omits `now` and device clock is skewed, but live WS ticks show advancing last_active
+        let skewedDeviceNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let activeFallback = NezhaAdapter.mapNezhaV1Node(
+            snapshot.servers[0],
+            panel: v1Panel,
+            groupMap: [:],
+            now: skewedDeviceNow,
+            recentlyObservedActive: true
+        )
+        XCTAssertTrue(activeFallback.isOnline)
+
+        // PascalCase LastActive + space-separated >3-digit fractional timestamp
+        let customForkItem: [String: Any] = [
+            "id": 14,
+            "name": "CustomFork-Online",
+            "LastActive": "2025-10-09 10:53:18.987654Z",
+            "state": ["cpu": 5.0, "uptime": 120]
+        ]
+        let customForkNode = NezhaAdapter.mapNezhaV1Node(customForkItem, panel: v1Panel, groupMap: [:], now: serverNow)
+        XCTAssertTrue(customForkNode.isOnline)
+    }
+
+    func testCloudflareChallengeDetectionClearanceAndCookieMatching() throws {
+        let apiURL = URL(string: "https://probe.example.com/api/v1/server")!
+        let wsURL = URL(string: "wss://probe.example.com:8443/api/v1/ws/server")!
+
+        // 1. cf-mitigated: challenge header
+        let headerChallenge = try XCTUnwrap(HTTPURLResponse(
+            url: apiURL,
+            statusCode: 403,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["cf-mitigated": "challenge"]
+        ))
+        XCTAssertTrue(PanelHTTPClient.isCloudflareChallenge(response: headerChallenge, data: nil))
+
+        // 2. HTML challenge page body
+        let htmlResponse = try XCTUnwrap(HTTPURLResponse(
+            url: apiURL,
+            statusCode: 403,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/html"]
+        ))
+        let htmlBody = Data("<html><head><title>Just a moment...</title></head><body>Cloudflare /cdn-cgi/challenge-platform/</body></html>".utf8)
+        XCTAssertTrue(PanelHTTPClient.isCloudflareChallenge(response: htmlResponse, data: htmlBody))
+
+        // 3. Normal JSON 403 auth error must NOT trigger Cloudflare challenge
+        let jsonBody = Data(#"{"success":false,"error":"unauthorized"}"#.utf8)
+        XCTAssertFalse(PanelHTTPClient.isCloudflareChallenge(response: htmlResponse, data: jsonBody))
+
+        // 4. WebSocket URL converts to HTTPS root page URL for WKWebView
+        XCTAssertEqual(
+            PanelHTTPClient.cloudflareChallengePageURL(from: wsURL).absoluteString,
+            "https://probe.example.com:8443/"
+        )
+
+        // 5. CF clearance cookies & UA propagate into PanelHTTPClient and survive preservingCloudflare reset
+        let panelID = UUID()
+        defer { PanelCookieJarRegistry.shared.reset(for: panelID) }
+
+        let cfCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: ".example.com",
+            .path: "/",
+            .name: "cf_clearance",
+            .value: "cf-token-123",
+            .secure: "TRUE"
+        ]))
+        let sessionCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "probe.example.com",
+            .path: "/",
+            .name: "session_token",
+            .value: "old-session",
+            .secure: "TRUE"
+        ]))
+        let safariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15"
+        PanelCookieJarRegistry.shared.storeCloudflareClearance(
+            cookies: [cfCookie, sessionCookie],
+            userAgent: safariUA,
+            for: panelID
+        )
+        PanelCookieJarRegistry.shared.reset(for: panelID, preservingCloudflare: true)
+
+        let client = PanelHTTPClient(panelID: panelID)
+        let req = client.buildURLRequest(url: apiURL, secrets: PanelSecrets(cfCookies: "cf_clearance=cf-token-123", cfUserAgent: safariUA))
+        XCTAssertEqual(req.value(forHTTPHeaderField: "User-Agent"), safariUA)
+        let cookieHeader = req.value(forHTTPHeaderField: "Cookie") ?? ""
+        XCTAssertTrue(cookieHeader.contains("cf_clearance=cf-token-123"))
+        XCTAssertFalse(cookieHeader.contains("session_token=old-session"))
+
+        // 5b. WebSocket wss:// requests normalize cookie lookup to https:// so jar cookies attach without explicit secrets.cfCookies
+        XCTAssertEqual(
+            PanelHTTPClient.httpCookieLookupURL(from: wsURL).absoluteString,
+            "https://probe.example.com:8443/api/v1/ws/server"
+        )
+        let wsReq = client.buildURLRequest(url: wsURL, secrets: nil, isWebSocket: true)
+        XCTAssertEqual(wsReq.value(forHTTPHeaderField: "User-Agent"), safariUA)
+        XCTAssertTrue((wsReq.value(forHTTPHeaderField: "Cookie") ?? "").contains("cf_clearance=cf-token-123"))
+
+        // 6. Host matching (including redirected hosts) & CF-only cookie selection
+        XCTAssertTrue(CloudflareCookieHelper.cookieMatchesHost(cfCookie, host: "probe.example.com"))
+        XCTAssertTrue(CloudflareCookieHelper.cookieMatchesHost(cfCookie, host: "example.com"))
+        XCTAssertFalse(CloudflareCookieHelper.cookieMatchesHost(cfCookie, host: "evil-example.com"))
+
+        let wwwCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "www.other.com",
+            .path: "/",
+            .name: "cf_clearance",
+            .value: "www-token",
+            .secure: "TRUE"
+        ]))
+        XCTAssertTrue(CloudflareCookieHelper.cookieMatchesAnyHost(wwwCookie, hosts: ["other.com", "www.other.com"]))
+        let selectedCF = CloudflareCookieHelper.selectClearanceCookies(from: [cfCookie, sessionCookie])
+        XCTAssertEqual(selectedCF.map(\.name), ["cf_clearance"])
+        let fallbackOnly = CloudflareCookieHelper.selectClearanceCookies(from: [sessionCookie])
+        XCTAssertEqual(fallbackOnly.map(\.name), ["session_token"])
+    }
 }
 
 private final class MockRecoveryAdapter: PanelAdapter, @unchecked Sendable {

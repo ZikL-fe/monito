@@ -215,14 +215,14 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
         guard !panel.username.isEmpty, let password = secrets?.password, !password.isEmpty else {
             throw PanelAdapterError.authenticationRequired("请输入 Komari 管理员账号和密码")
         }
-        PanelCookieJarRegistry.shared.reset(for: panel.id)
+        PanelCookieJarRegistry.shared.reset(for: panel.id, preservingCloudflare: true)
         let url = try makeURL("/api/login")
         var bodyObj: [String: String] = ["username": panel.username, "password": password]
         if let totp = secrets?.twoFactorSecret, !totp.isEmpty {
             bodyObj["2fa_code"] = totp
         }
         let body = try JSONSerialization.data(withJSONObject: bodyObj)
-        let (data, httpResp) = try await http.request(url: url, method: "POST", body: body, secrets: nil, extraCookies: extraCookies)
+        let (data, httpResp) = try await http.request(url: url, method: "POST", body: body, secrets: secrets?.cloudflareOnly, extraCookies: extraCookies)
 
         var updated = secrets ?? PanelSecrets()
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -315,7 +315,7 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 }
             } catch let err as PanelAdapterError {
                 switch err {
-                case .sessionExpired, .authenticationRequired:
+                case .cloudflareChallenge, .sessionExpired, .authenticationRequired:
                     throw err
                 default:
                     primaryError = err
@@ -603,6 +603,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                     try? await KeychainStore.shared.saveSecrets(authed, for: panel.id)
                 }
             } catch let err as PanelAdapterError {
+                if case .cloudflareChallenge(let challengeURL, let msg) = err {
+                    onStateChange(.cloudflareChallenge(challengeURL, msg))
+                    return
+                }
                 if case .sessionExpired(let msg) = err {
                     onStateChange(.expired(msg))
                     return
@@ -625,6 +629,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                 onStateChange(.connected)
             }
         } catch let err as PanelAdapterError {
+            if case .cloudflareChallenge(let challengeURL, let msg) = err {
+                onStateChange(.cloudflareChallenge(challengeURL, msg))
+                return
+            }
             if case .sessionExpired(let msg) = err {
                 onStateChange(.expired(msg))
                 return
@@ -743,12 +751,24 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
             } catch {
                 if Task.isCancelled { return }
                 if let adapterErr = error as? PanelAdapterError {
+                    if case .cloudflareChallenge(let challengeURL, let msg) = adapterErr {
+                        onStateChange(.cloudflareChallenge(challengeURL, msg))
+                        return
+                    }
                     if case .sessionExpired(let msg) = adapterErr {
-                        if panel.authMode == .credentials,
-                           let authed = try? await authenticate(secrets: latestSecrets(fallback: activeSecrets)) {
-                            activeSecrets = authed
-                            try? await KeychainStore.shared.saveSecrets(authed, for: panel.id)
-                            continue
+                        if panel.authMode == .credentials {
+                            do {
+                                if let authed = try await authenticate(secrets: latestSecrets(fallback: activeSecrets)) {
+                                    activeSecrets = authed
+                                    try? await KeychainStore.shared.saveSecrets(authed, for: panel.id)
+                                    continue
+                                }
+                            } catch PanelAdapterError.cloudflareChallenge(let challengeURL, let cfMsg) {
+                                onStateChange(.cloudflareChallenge(challengeURL, cfMsg))
+                                return
+                            } catch {
+                                // Fall through to .expired(msg)
+                            }
                         }
                         onStateChange(.expired(msg))
                         return
@@ -774,6 +794,10 @@ public final class KomariAdapter: PanelAdapter, @unchecked Sendable {
                         continue
                     }
                 } catch let err as PanelAdapterError {
+                    if case .cloudflareChallenge(let challengeURL, let msg) = err {
+                        onStateChange(.cloudflareChallenge(challengeURL, msg))
+                        return
+                    }
                     if case .sessionExpired(let msg) = err {
                         onStateChange(.expired(msg))
                         return

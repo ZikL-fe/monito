@@ -4,6 +4,7 @@ public enum PanelAdapterError: LocalizedError, Sendable {
     case invalidURL
     case authenticationRequired(String)
     case sessionExpired(String)
+    case cloudflareChallenge(url: URL, message: String)
     case unsupportedOperation(String)
     case networkError(String)
     case serverError(String)
@@ -14,6 +15,7 @@ public enum PanelAdapterError: LocalizedError, Sendable {
         case .invalidURL: return "面板地址无效"
         case .authenticationRequired(let msg): return "需要认证: \(msg)"
         case .sessionExpired(let msg): return "登录凭证已过期: \(msg)"
+        case .cloudflareChallenge(_, let msg): return msg.isEmpty ? "触发 Cloudflare 防护盾，需要手动点击验证" : msg
         case .unsupportedOperation(let msg): return msg
         case .networkError(let msg): return "网络错误: \(msg)"
         case .serverError(let msg): return "服务端错误: \(msg)"
@@ -130,14 +132,24 @@ public extension PanelAdapter {
                 try await Task.sleep(nanoseconds: 4_000_000_000)
             } catch let err as PanelAdapterError {
                 switch err {
+                case .cloudflareChallenge(let challengeURL, let msg):
+                    onStateChange(.cloudflareChallenge(challengeURL, msg))
+                    return
                 case .sessionExpired(let msg), .authenticationRequired(let msg):
                     if !didAttemptReauth && (panel.authMode == .credentials || panel.authMode == .apiKey || panel.authMode == .githubOrEmergency) {
                         didAttemptReauth = true
                         onStateChange(.reconnecting)
-                        if let refreshed = try? await authenticate(secrets: activeSecrets) {
-                            activeSecrets = refreshed
-                            try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
-                            continue
+                        do {
+                            if let refreshed = try await authenticate(secrets: activeSecrets) {
+                                activeSecrets = refreshed
+                                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                                continue
+                            }
+                        } catch PanelAdapterError.cloudflareChallenge(let challengeURL, let cfMsg) {
+                            onStateChange(.cloudflareChallenge(challengeURL, cfMsg))
+                            return
+                        } catch {
+                            // Fall through to .expired(msg)
                         }
                     }
                     onStateChange(.expired(msg))
@@ -277,8 +289,16 @@ final class PanelCookieJarRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private var jars: [UUID: HTTPCookieStorage] = [:]
+    private var cfUserAgents: [UUID: String] = [:]
 
     private init() {}
+
+    static func isCloudflareCookieName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == "cf_clearance"
+            || lower == "__cf_bm"
+            || lower.hasPrefix("cf_chl_")
+    }
 
     func cookieStorage(for panelID: UUID?) -> HTTPCookieStorage {
         guard let panelID else {
@@ -294,9 +314,40 @@ final class PanelCookieJarRegistry: @unchecked Sendable {
         return storage
     }
 
-    func reset(for panelID: UUID) {
+    func storeCloudflareClearance(cookies: [HTTPCookie], userAgent: String?, for panelID: UUID) {
+        let storage = cookieStorage(for: panelID)
+        for cookie in cookies {
+            storage.setCookie(cookie)
+        }
+        if let ua = userAgent?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            lock.lock()
+            cfUserAgents[panelID] = ua
+            lock.unlock()
+        }
+    }
+
+    func cloudflareUserAgent(for panelID: UUID?) -> String? {
+        guard let panelID else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return cfUserAgents[panelID]
+    }
+
+    func reset(for panelID: UUID, preservingCloudflare: Bool = false) {
+        if preservingCloudflare {
+            lock.lock()
+            let existing = jars[panelID]
+            lock.unlock()
+            existing?.cookies?.forEach { cookie in
+                if !Self.isCloudflareCookieName(cookie.name) {
+                    existing?.deleteCookie(cookie)
+                }
+            }
+            return
+        }
         lock.lock()
         let existing = jars.removeValue(forKey: panelID)
+        cfUserAgents.removeValue(forKey: panelID)
         lock.unlock()
         existing?.cookies?.forEach { existing?.deleteCookie($0) }
     }
@@ -500,8 +551,18 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
         guard let error else { return }
         let tid = task.taskIdentifier
         let mappedError: Error
-        if let http = task.response as? HTTPURLResponse, http.statusCode == 401 || http.statusCode == 403 {
-            mappedError = PanelAdapterError.sessionExpired("HTTP \(http.statusCode)")
+        if let http = task.response as? HTTPURLResponse {
+            if Self.isCloudflareChallenge(response: http, data: nil) {
+                let pageURL = Self.cloudflareChallengePageURL(from: http.url ?? task.originalRequest?.url)
+                mappedError = PanelAdapterError.cloudflareChallenge(
+                    url: pageURL,
+                    message: "触发 Cloudflare 防护盾，需要手动点击验证"
+                )
+            } else if http.statusCode == 401 || http.statusCode == 403 {
+                mappedError = PanelAdapterError.sessionExpired("HTTP \(http.statusCode)")
+            } else {
+                mappedError = PanelAdapterError.networkError(error.localizedDescription)
+            }
         } else {
             mappedError = PanelAdapterError.networkError(error.localizedDescription)
         }
@@ -545,7 +606,10 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
             req.setValue(value, forHTTPHeaderField: key)
         }
 
-        setHeader("User-Agent", "ServerMonito-iOS/1.2.12")
+        let effectiveUA = PanelCookieJarRegistry.shared.cloudflareUserAgent(for: panelID)
+            ?? (secrets?.cfUserAgent?.isEmpty == false ? secrets?.cfUserAgent : nil)
+            ?? "ServerMonito-iOS/1.2.13"
+        setHeader("User-Agent", effectiveUA)
         if !isWebSocket {
             setHeader("Accept", "application/json, */*")
             if body != nil {
@@ -560,7 +624,17 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
         }
 
         var mergedCookies: [String: String] = [:]
-        for cookie in cookieStorage.cookies(for: url) ?? [] {
+        if let cfCookies = secrets?.cfCookies, !cfCookies.isEmpty {
+            for part in cfCookies.components(separatedBy: ";") {
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, let eq = trimmed.firstIndex(of: "=") else { continue }
+                let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty { mergedCookies[k] = v }
+            }
+        }
+        let cookieLookupURL = Self.httpCookieLookupURL(from: url)
+        for cookie in cookieStorage.cookies(for: cookieLookupURL) ?? [] {
             mergedCookies[cookie.name] = cookie.value
         }
         if let sessionCookie = secrets?.sessionCookie, !sessionCookie.isEmpty {
@@ -603,6 +677,15 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
         }
 
         return req
+    }
+
+    static func httpCookieLookupURL(from url: URL) -> URL {
+        guard let scheme = url.scheme?.lowercased(), scheme == "ws" || scheme == "wss" else {
+            return url
+        }
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.scheme = (scheme == "wss") ? "https" : "http"
+        return components?.url ?? url
     }
 
     private static func deriveOriginHeader(from url: URL) -> String? {
@@ -678,6 +761,13 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
                 cookieStorage.setCookie(cookie)
             }
         }
+        if Self.isCloudflareChallenge(response: http, data: data) {
+            let pageURL = Self.cloudflareChallengePageURL(from: http.url ?? req.url ?? url)
+            throw PanelAdapterError.cloudflareChallenge(
+                url: pageURL,
+                message: "触发 Cloudflare 防护盾，需要手动点击验证"
+            )
+        }
         if http.statusCode == 401 || http.statusCode == 403 {
             let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
             throw PanelAdapterError.sessionExpired(msg)
@@ -687,6 +777,51 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
             throw PanelAdapterError.serverError("HTTP \(http.statusCode): \(msg)")
         }
         return (data, http)
+    }
+
+    static func isCloudflareChallenge(response: HTTPURLResponse, data: Data?) -> Bool {
+        if let mitigated = response.value(forHTTPHeaderField: "cf-mitigated"),
+           mitigated.lowercased().contains("challenge") {
+            return true
+        }
+        guard response.statusCode == 403 || response.statusCode == 503 || response.statusCode == 429 else {
+            return false
+        }
+        guard let data, !data.isEmpty,
+              let body = String(data: data.prefix(16_384), encoding: .utf8) else {
+            return false
+        }
+        let lower = body.lowercased()
+        if lower.contains("/cdn-cgi/challenge-platform/")
+            || lower.contains("window._cf_chl_opt")
+            || lower.contains("cf-turnstile")
+            || lower.contains("challenges.cloudflare.com")
+            || lower.contains("attention required! | cloudflare")
+            || lower.contains("checking your browser before accessing") {
+            return true
+        }
+        if lower.contains("just a moment...")
+            && (lower.contains("cloudflare") || lower.contains("cf-browser-verification") || lower.contains("ray id")) {
+            return true
+        }
+        return false
+    }
+
+    static func cloudflareChallengePageURL(from requestURL: URL?) -> URL {
+        guard let requestURL, let host = requestURL.host, !host.isEmpty else {
+            return URL(string: "https://cloudflare.com")!
+        }
+        let scheme: String
+        switch requestURL.scheme?.lowercased() {
+        case "ws", "http": scheme = "http"
+        default: scheme = "https"
+        }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.port = requestURL.port
+        components.path = "/"
+        return components.url ?? requestURL
     }
 
     func webSocketTask(

@@ -5,6 +5,12 @@ enum DashboardRootTab: Hashable {
     case settings
 }
 
+private struct CloudflareChallengeTarget: Identifiable {
+    let id: UUID
+    let panel: PanelConfig
+    let url: URL
+}
+
 struct RootDashboardView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -17,6 +23,7 @@ struct RootDashboardView: View {
     @State private var sortBannerMessage: String?
     @State private var sortBannerDismissTask: Task<Void, Never>?
     @State private var selectedNode: ServerNode?
+    @State private var cloudflareTarget: CloudflareChallengeTarget?
 
     var body: some View {
         NavigationStack {
@@ -56,6 +63,17 @@ struct RootDashboardView: View {
             .sheet(isPresented: $isShowingSortSheet) {
                 ServerOrderEditorSheet(initialPanelID: appState.selectedPanelID) { outcome in
                     presentSortOutcomeBanner(outcome)
+                }
+            }
+            .sheet(item: $cloudflareTarget) { target in
+                CloudflareChallengeSheet(
+                    panelName: target.panel.name,
+                    targetURL: target.url,
+                    allowInsecureTLS: target.panel.allowInsecureTLS
+                ) { result in
+                    Task {
+                        await appState.applyCloudflareClearance(result, for: target.panel.id)
+                    }
                 }
             }
             .sheet(isPresented: $appState.isFloatingTerminalPresented) {
@@ -333,26 +351,44 @@ struct RootDashboardView: View {
         if !expiredOrFailed.isEmpty {
             ForEach(expiredOrFailed, id: \.0.id) { item in
                 HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Image(systemName: item.1.isCloudflareChallenge ? "shield.lefthalf.filled" : "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(item.0.name) · \(item.1.badgeText)")
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        if case .expired(let msg) = item.1 {
+                        if case .cloudflareChallenge(_, let msg) = item.1 {
+                            Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        } else if case .expired(let msg) = item.1 {
                             Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         } else if case .failed(let msg) = item.1 {
                             Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
                     Spacer(minLength: 4)
-                    Button("重连") {
-                        appState.restartStream(for: item.0.id)
+                    if case .cloudflareChallenge(let challengeURL, _) = item.1 {
+                        Button("点击过盾") {
+                            let targetURL = URL(string: item.0.normalizedBaseURL) ?? challengeURL
+                            cloudflareTarget = CloudflareChallengeTarget(
+                                id: item.0.id,
+                                panel: item.0,
+                                url: targetURL
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize()
+                    } else {
+                        Button("重连") {
+                            appState.restartStream(for: item.0.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .fixedSize()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .lineLimit(1)
-                    .fixedSize()
                 }
                 .padding(12)
                 .serverMonitoCard(cornerRadius: 16)

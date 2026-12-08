@@ -32,38 +32,84 @@ private enum AdapterParseHelpers {
         return nil
     }
 
+    static func normalizeRFC3339FractionalSeconds(_ raw: String) -> String {
+        // Go's time.Time marshals RFC3339Nano with up to 9 fractional digits (e.g. .123456789+08:00).
+        // Truncate fractional part to 3 digits so ISO8601DateFormatter parses reliably on all iOS versions.
+        guard let tIdx = raw.firstIndex(of: "T") ?? raw.firstIndex(of: "t") ?? raw.firstIndex(of: " "),
+              let dotIdx = raw[tIdx...].firstIndex(of: ".") else {
+            return raw
+        }
+        let fracStart = raw.index(after: dotIdx)
+        var fracEnd = fracStart
+        while fracEnd < raw.endIndex, raw[fracEnd].isNumber {
+            fracEnd = raw.index(after: fracEnd)
+        }
+        let digitCount = raw.distance(from: fracStart, to: fracEnd)
+        guard digitCount > 3 else { return raw }
+        let keptEnd = raw.index(fracStart, offsetBy: 3)
+        return String(raw[..<keptEnd]) + String(raw[fracEnd...])
+    }
+
     static func parseRFC3339(_ raw: String?) -> Date? {
-        guard let raw, !raw.isEmpty else { return nil }
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = normalizeRFC3339FractionalSeconds(trimmed)
+
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fractional.date(from: raw) { return d }
+        if let d = fractional.date(from: normalized) { return d }
 
         let standard = ISO8601DateFormatter()
         standard.formatOptions = [.withInternetDateTime]
-        if let d = standard.date(from: raw) { return d }
+        if let d = standard.date(from: normalized) { return d }
 
         let pbFormatter = DateFormatter()
         pbFormatter.locale = Locale(identifier: "en_US_POSIX")
         pbFormatter.timeZone = TimeZone(secondsFromGMT: 0)
         for fmt in ["yyyy-MM-dd HH:mm:ss.SSSZ", "yyyy-MM-dd HH:mm:ssZ", "yyyy-MM-dd HH:mm:ss"] {
             pbFormatter.dateFormat = fmt
-            if let d = pbFormatter.date(from: raw) { return d }
+            if let d = pbFormatter.date(from: normalized) { return d }
         }
         return nil
     }
 
+    static func parseHTTPDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return fmt.date(from: trimmed)
+    }
+
     static func parseTimestampSeconds(_ value: Any?) -> Date? {
         if let s = value as? String {
-            if let d = parseRFC3339(s) { return d }
-            if let num = Double(s) {
-                return Date(timeIntervalSince1970: num > 10_000_000_000 ? num / 1000.0 : num)
+            if let d = parseRFC3339(s) {
+                return d.timeIntervalSince1970 > 0 ? d : nil
+            }
+            if let num = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), num > 0 {
+                return dateFromNumericTimestamp(num)
             }
             return nil
         }
         if let num = double(value), num > 0 {
-            return Date(timeIntervalSince1970: num > 10_000_000_000 ? num / 1000.0 : num)
+            return dateFromNumericTimestamp(num)
         }
         return nil
+    }
+
+    private static func dateFromNumericTimestamp(_ num: Double) -> Date {
+        if num > 10_000_000_000_000_000 { // nanoseconds
+            return Date(timeIntervalSince1970: num / 1_000_000_000.0)
+        } else if num > 10_000_000_000_000 { // microseconds
+            return Date(timeIntervalSince1970: num / 1_000_000.0)
+        } else if num > 10_000_000_000 { // milliseconds
+            return Date(timeIntervalSince1970: num / 1000.0)
+        }
+        return Date(timeIntervalSince1970: num)
     }
 
     static func parseDoubleList(_ value: Any?) -> [Double] {
@@ -95,6 +141,8 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
     public let panel: PanelConfig
     public let isV1: Bool
     private let http: PanelHTTPClient
+    private let clockLock = NSLock()
+    private var cachedServerClockOffset: TimeInterval?
 
     public init(
         panel: PanelConfig,
@@ -111,6 +159,27 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
             timeoutSeconds: timeoutSeconds,
             customHeaders: merged
         )
+    }
+
+    private func recordServerNow(_ serverNow: Date?) {
+        guard let serverNow else { return }
+        let offset = serverNow.timeIntervalSince(Date())
+        clockLock.lock()
+        cachedServerClockOffset = offset
+        clockLock.unlock()
+    }
+
+    private func estimatedServerNow(httpResponse: HTTPURLResponse?) -> Date {
+        clockLock.lock()
+        let offset = cachedServerClockOffset
+        clockLock.unlock()
+        if let offset {
+            return Date().addingTimeInterval(offset)
+        }
+        if let httpDate = AdapterParseHelpers.parseHTTPDate(httpResponse?.value(forHTTPHeaderField: "Date")) {
+            return httpDate
+        }
+        return Date()
     }
 
     private func url(_ path: String) throws -> URL {
@@ -156,7 +225,8 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
             url: try url("/api/v1/login"),
             method: "POST",
             headers: ["Authorization": ""],
-            body: body
+            body: body,
+            secrets: secrets?.cloudflareOnly
         )
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PanelAdapterError.decodingError("Nezha V1 登录响应解析失败")
@@ -199,14 +269,23 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
         return map
     }
 
-    private func fetchGuestWebSocketSnapshot(secrets: PanelSecrets?) async throws -> [[String: Any]] {
+    static func parseWebSocketSnapshot(_ payloadData: Data) -> (servers: [[String: Any]], serverNow: Date?)? {
+        guard let root = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+              let servers = root["servers"] as? [[String: Any]] else {
+            return nil
+        }
+        let serverNow = AdapterParseHelpers.parseTimestampSeconds(root["now"])
+        return (servers, serverNow)
+    }
+
+    private func fetchGuestWebSocketSnapshot(secrets: PanelSecrets?) async throws -> (servers: [[String: Any]], serverNow: Date?) {
         let path = isV1 ? "/api/v1/ws/server" : "/ws"
         let socketURL = try wsURL(path)
         let headers = authHeaders(for: secrets)
         let ws = try await http.openWebSocketTask(
             url: socketURL,
             headers: headers,
-            secrets: isV1 ? secrets : nil,
+            secrets: isV1 ? secrets : secrets?.cloudflareOnly,
             timeout: min(http.effectiveTimeout, 12)
         )
         defer { ws.cancel(with: .normalClosure, reason: nil) }
@@ -221,45 +300,47 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
         @unknown default: payloadData = nil
         }
         guard let payloadData,
-              let root = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
-              let servers = root["servers"] as? [[String: Any]] else {
+              let snapshot = Self.parseWebSocketSnapshot(payloadData) else {
             throw PanelAdapterError.decodingError("哪吒 WebSocket 返回格式异常")
         }
-        return servers
+        recordServerNow(snapshot.serverNow)
+        return snapshot
     }
 
     public func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode] {
         if panel.authMode == .guest {
-            let servers = try await fetchGuestWebSocketSnapshot(secrets: secrets)
-            return servers.map { item in
+            let snapshot = try await fetchGuestWebSocketSnapshot(secrets: secrets)
+            let referenceNow = snapshot.serverNow ?? Date()
+            return snapshot.servers.map { item in
                 isV1
-                    ? Self.mapNezhaV1Node(item, panel: panel, groupMap: [:])
-                    : Self.mapNezhaV0Node(item, panel: panel)
+                    ? Self.mapNezhaV1Node(item, panel: panel, groupMap: [:], now: referenceNow)
+                    : Self.mapNezhaV0Node(item, panel: panel, now: referenceNow)
             }
         }
 
         if isV1 {
-            func performV1(_ activeSecrets: PanelSecrets?) async throws -> Data {
-                let (data, _) = try await http.request(url: try url("/api/v1/server"), secrets: activeSecrets)
+            func performV1(_ activeSecrets: PanelSecrets?) async throws -> (Data, HTTPURLResponse) {
+                let (data, resp) = try await http.request(url: try url("/api/v1/server"), secrets: activeSecrets)
                 if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let success = root["success"] as? Bool, !success {
                     let msg = (root["error"] as? String) ?? (root["message"] as? String) ?? "Nezha V1 会话已过期"
                     throw PanelAdapterError.sessionExpired(msg)
                 }
-                return data
+                return (data, resp)
             }
 
             let data: Data
+            let response: HTTPURLResponse
             var effectiveSecrets = secrets
             do {
-                data = try await performV1(secrets)
+                (data, response) = try await performV1(secrets)
             } catch PanelAdapterError.sessionExpired where panel.authMode == .credentials {
                 let refreshed = try await authenticate(secrets: secrets)
                 effectiveSecrets = refreshed
                 if let refreshed {
                     try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
                 }
-                data = try await performV1(refreshed)
+                (data, response) = try await performV1(refreshed)
             }
 
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -267,10 +348,11 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
             }
             let list = (root["data"] as? [[String: Any]]) ?? []
             let groupMap = await fetchGroupMap(secrets: effectiveSecrets)
-            return list.map { Self.mapNezhaV1Node($0, panel: panel, groupMap: groupMap) }
+            let referenceNow = estimatedServerNow(httpResponse: response)
+            return list.map { Self.mapNezhaV1Node($0, panel: panel, groupMap: groupMap, now: referenceNow) }
         } else {
             let detailsURL = try url("/api/v1/server/details")
-            let (data, _) = try await http.request(
+            let (data, response) = try await http.request(
                 url: detailsURL,
                 headers: authHeaders(for: secrets),
                 secrets: secrets
@@ -286,7 +368,8 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
                 throw PanelAdapterError.serverError(msg)
             }
             let list = (root["result"] as? [[String: Any]]) ?? (root["data"] as? [[String: Any]]) ?? []
-            return list.map { Self.mapNezhaV0Node($0, panel: panel) }
+            let referenceNow = estimatedServerNow(httpResponse: response)
+            return list.map { Self.mapNezhaV0Node($0, panel: panel, now: referenceNow) }
         }
     }
 
@@ -308,6 +391,9 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
                     try await Task.sleep(nanoseconds: 4_000_000_000)
                 } catch let err as PanelAdapterError {
                     switch err {
+                    case .cloudflareChallenge(let challengeURL, let msg):
+                        onStateChange(.cloudflareChallenge(challengeURL, msg))
+                        return
                     case .sessionExpired(let msg), .authenticationRequired(let msg):
                         onStateChange(.expired(msg))
                         return
@@ -330,7 +416,9 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
         var activeSecrets = secrets
         var didAttemptReauth = false
         var backoffSeconds: UInt64 = 2
-        let groupMap = await fetchGroupMap(secrets: activeSecrets)
+        var groupMap = await fetchGroupMap(secrets: activeSecrets)
+        var lastSeenActiveByID: [String: Date] = [:]
+        var lastObservedActivityAt: [String: Date] = [:]
 
         while !Task.isCancelled {
             do {
@@ -339,7 +427,7 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
                 let ws = try await http.openWebSocketTask(
                     url: socketURL,
                     headers: authHeaders(for: activeSecrets),
-                    secrets: isV1 ? activeSecrets : nil,
+                    secrets: isV1 ? activeSecrets : activeSecrets?.cloudflareOnly,
                     timeout: min(http.effectiveTimeout, 15)
                 )
                 didAttemptReauth = false
@@ -363,26 +451,60 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
                     @unknown default: payloadData = nil
                     }
                     if let payloadData,
-                       let root = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
-                       let servers = root["servers"] as? [[String: Any]] {
-                        let mapped = servers.map { item in
-                            isV1
-                                ? Self.mapNezhaV1Node(item, panel: panel, groupMap: groupMap)
-                                : Self.mapNezhaV0Node(item, panel: panel)
+                       let snapshot = Self.parseWebSocketSnapshot(payloadData) {
+                        recordServerNow(snapshot.serverNow)
+                        let localNow = Date()
+                        let referenceNow = snapshot.serverNow ?? localNow
+                        let mapped = snapshot.servers.map { item -> ServerNode in
+                            let idStr = "\(item["id"] ?? item["ID"] ?? "")"
+                            let parsedActive = AdapterParseHelpers.parseTimestampSeconds(item["last_active"] ?? item["LastActive"])
+                            if !idStr.isEmpty, let parsedActive {
+                                if let prev = lastSeenActiveByID[idStr], parsedActive > prev {
+                                    lastObservedActivityAt[idStr] = localNow
+                                }
+                                lastSeenActiveByID[idStr] = parsedActive
+                            }
+                            let recentlyActive = !idStr.isEmpty
+                                && lastObservedActivityAt[idStr].map({ localNow.timeIntervalSince($0) <= 30 }) == true
+                            return isV1
+                                ? Self.mapNezhaV1Node(
+                                    item,
+                                    panel: panel,
+                                    groupMap: groupMap,
+                                    now: referenceNow,
+                                    recentlyObservedActive: recentlyActive
+                                )
+                                : Self.mapNezhaV0Node(
+                                    item,
+                                    panel: panel,
+                                    now: referenceNow,
+                                    recentlyObservedActive: recentlyActive
+                                )
                         }
                         onUpdate(mapped)
                     }
                 }
             } catch let err as PanelAdapterError {
                 switch err {
+                case .cloudflareChallenge(let challengeURL, let msg):
+                    onStateChange(.cloudflareChallenge(challengeURL, msg))
+                    return
                 case .sessionExpired(let msg), .authenticationRequired(let msg):
                     if !didAttemptReauth && isV1 && panel.authMode == .credentials {
                         didAttemptReauth = true
                         onStateChange(.reconnecting)
-                        if let refreshed = try? await authenticate(secrets: activeSecrets) {
-                            activeSecrets = refreshed
-                            try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
-                            continue
+                        do {
+                            if let refreshed = try await authenticate(secrets: activeSecrets) {
+                                activeSecrets = refreshed
+                                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                                groupMap = await fetchGroupMap(secrets: activeSecrets)
+                                continue
+                            }
+                        } catch PanelAdapterError.cloudflareChallenge(let challengeURL, let cfMsg) {
+                            onStateChange(.cloudflareChallenge(challengeURL, cfMsg))
+                            return
+                        } catch {
+                            // Fall through to .expired(msg)
                         }
                     }
                     onStateChange(.expired(msg))
@@ -507,7 +629,8 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
         _ item: [String: Any],
         panel: PanelConfig,
         groupMap: [String: String],
-        now: Date = Date()
+        now: Date = Date(),
+        recentlyObservedActive: Bool = false
     ) -> ServerNode {
         let idStr = "\(item["id"] ?? UUID().uuidString)"
         let name = (item["name"] as? String) ?? "Server \(idStr)"
@@ -552,13 +675,13 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
         }
         let gpuAvg: Double? = gpuValues.isEmpty ? nil : (gpuValues.reduce(0, +) / Double(gpuValues.count))
 
-        let lastActive = AdapterParseHelpers.parseTimestampSeconds(item["last_active"])
+        let lastActive = AdapterParseHelpers.parseTimestampSeconds(item["last_active"] ?? item["LastActive"])
         let uptimeSeconds = AdapterParseHelpers.int64(state["uptime"]) ?? 0
         let isOnline: Bool
         if let lastActive {
-            isOnline = abs(now.timeIntervalSince(lastActive)) <= 30
+            isOnline = abs(now.timeIntervalSince(lastActive)) <= 30 || recentlyObservedActive
         } else {
-            isOnline = uptimeSeconds > 0
+            isOnline = uptimeSeconds > 0 || recentlyObservedActive
         }
 
         let metrics = NodeMetrics(
@@ -646,7 +769,8 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
     static func mapNezhaV0Node(
         _ item: [String: Any],
         panel: PanelConfig,
-        now: Date = Date()
+        now: Date = Date(),
+        recentlyObservedActive: Bool = false
     ) -> ServerNode {
         let idStr = "\(item["id"] ?? item["ID"] ?? UUID().uuidString)"
         let name = (item["name"] as? String) ?? (item["Name"] as? String) ?? "Server \(idStr)"
@@ -683,9 +807,9 @@ public final class NezhaAdapter: PanelAdapter, @unchecked Sendable {
         let uptimeSeconds = AdapterParseHelpers.int64(state["Uptime"] ?? state["uptime"]) ?? 0
         let isOnline: Bool
         if let lastActive {
-            isOnline = abs(now.timeIntervalSince(lastActive)) <= 30
+            isOnline = abs(now.timeIntervalSince(lastActive)) <= 30 || recentlyObservedActive
         } else {
-            isOnline = uptimeSeconds > 0
+            isOnline = uptimeSeconds > 0 || recentlyObservedActive
         }
 
         let metrics = NodeMetrics(
@@ -820,7 +944,7 @@ public final class NodeGetAdapter: PanelAdapter, @unchecked Sendable {
         method: String,
         params: [String: Any] = [:],
         secrets: PanelSecrets?
-    ) async throws -> Any {
+    ) async throws -> (result: Any, serverNow: Date?) {
         var mergedParams = params
         if mergedParams["token"] == nil, let token = Self.buildToken(panel: panel, secrets: secrets) {
             mergedParams["token"] = token
@@ -832,11 +956,12 @@ public final class NodeGetAdapter: PanelAdapter, @unchecked Sendable {
             "params": mergedParams
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let (data, _) = try await http.request(
+        let (data, response) = try await http.request(
             url: try rpcURL(),
             method: "POST",
             headers: ["Authorization": ""],
-            body: body
+            body: body,
+            secrets: secrets?.cloudflareOnly
         )
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PanelAdapterError.decodingError("NodeGet JSON-RPC 返回格式异常")
@@ -850,7 +975,8 @@ public final class NodeGetAdapter: PanelAdapter, @unchecked Sendable {
             }
             throw PanelAdapterError.serverError(message)
         }
-        return root["result"] ?? NSNull()
+        let serverNow = AdapterParseHelpers.parseHTTPDate(response.value(forHTTPHeaderField: "Date"))
+        return (root["result"] ?? NSNull(), serverNow)
     }
 
     public func authenticate(secrets: PanelSecrets?) async throws -> PanelSecrets? {
@@ -872,12 +998,13 @@ public final class NodeGetAdapter: PanelAdapter, @unchecked Sendable {
 
         for method in candidateMethods {
             do {
-                let result = try await rpcCall(method: method, secrets: secrets)
-                let nodes = Self.parseNodesResponse(result, panel: panel)
+                let (result, serverNow) = try await rpcCall(method: method, secrets: secrets)
+                let nodes = Self.parseNodesResponse(result, panel: panel, now: serverNow ?? Date())
                 if !nodes.isEmpty || method == candidateMethods.last {
                     return nodes
                 }
             } catch let err as PanelAdapterError {
+                if case .cloudflareChallenge = err { throw err }
                 if case .authenticationRequired = err { throw err }
                 if case .sessionExpired = err { throw err }
                 lastMethodError = err
@@ -918,7 +1045,7 @@ public final class NodeGetAdapter: PanelAdapter, @unchecked Sendable {
         guard let wsURL = components.url else {
             throw PanelAdapterError.invalidURL
         }
-        return WebSocketRawTerminalSession(wsURL: wsURL, http: http, secrets: nil, framingMode: .raw)
+        return WebSocketRawTerminalSession(wsURL: wsURL, http: http, secrets: secrets?.cloudflareOnly, framingMode: .raw)
     }
 
     // MARK: - NodeGet Parsing
@@ -1101,7 +1228,8 @@ public final class DStatusAdapter: PanelAdapter, @unchecked Sendable {
             url: loginURL,
             method: "POST",
             headers: ["Authorization": ""],
-            body: body
+            body: body,
+            secrets: secrets?.cloudflareOnly
         )
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let success = json["success"] as? Bool, !success {
@@ -1125,13 +1253,16 @@ public final class DStatusAdapter: PanelAdapter, @unchecked Sendable {
         async let serversTask = http.request(url: serversURL, secrets: secrets)
         async let statusTask: (Data, HTTPURLResponse)? = try? await http.request(url: statusURL, secrets: secrets)
 
-        let (serversData, _) = try await serversTask
+        let (serversData, serversResp) = try await serversTask
         let statusResult = await statusTask
         let statusData = statusResult?.0
+        let serverNow = AdapterParseHelpers.parseHTTPDate(
+            statusResult?.1.value(forHTTPHeaderField: "Date") ?? serversResp.value(forHTTPHeaderField: "Date")
+        ) ?? Date()
 
         let serversJSON = try? JSONSerialization.jsonObject(with: serversData)
         let statusJSON = statusData.flatMap { try? JSONSerialization.jsonObject(with: $0) }
-        return Self.mergeServersAndStatus(serversJSON: serversJSON, statusJSON: statusJSON, panel: panel)
+        return Self.mergeServersAndStatus(serversJSON: serversJSON, statusJSON: statusJSON, panel: panel, now: serverNow)
     }
 
     // MARK: - DStatus Parsing
@@ -1369,7 +1500,8 @@ public final class BeszelAdapter: PanelAdapter, @unchecked Sendable {
                     url: try url(endpoint),
                     method: "POST",
                     headers: ["Authorization": ""],
-                    body: body
+                    body: body,
+                    secrets: secrets?.cloudflareOnly
                 )
                 if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let token = json["token"] as? String, !token.isEmpty {
@@ -1721,7 +1853,7 @@ public final class BandwagonAdapter: PanelAdapter, @unchecked Sendable {
         guard let url = components.url else {
             throw PanelAdapterError.invalidURL
         }
-        let (data, _) = try await http.request(url: url)
+        let (data, _) = try await http.request(url: url, secrets: secrets?.cloudflareOnly)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PanelAdapterError.decodingError("KiwiVM 返回解析失败")
         }
@@ -1748,6 +1880,9 @@ public final class BandwagonAdapter: PanelAdapter, @unchecked Sendable {
                 try await Task.sleep(nanoseconds: 45_000_000_000)
             } catch let err as PanelAdapterError {
                 switch err {
+                case .cloudflareChallenge(let challengeURL, let msg):
+                    onStateChange(.cloudflareChallenge(challengeURL, msg))
+                    return
                 case .sessionExpired(let msg), .authenticationRequired(let msg):
                     onStateChange(.expired(msg))
                     return
@@ -1958,7 +2093,8 @@ public final class CFMonitorAdapter: PanelAdapter, @unchecked Sendable {
             url: try url("/admin/api"),
             method: "POST",
             headers: ["Authorization": ""],
-            body: body
+            body: body,
+            secrets: secrets?.cloudflareOnly
         )
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PanelAdapterError.decodingError("CF-Server-Monitor 登录响应解析失败")
@@ -1978,8 +2114,9 @@ public final class CFMonitorAdapter: PanelAdapter, @unchecked Sendable {
     public func fetchNodes(secrets: PanelSecrets?) async throws -> [ServerNode] {
         let serversURL = try url("/api/servers")
         let data: Data
+        let response: HTTPURLResponse
         do {
-            (data, _) = try await http.request(
+            (data, response) = try await http.request(
                 url: serversURL,
                 headers: Self.authHeaders(panel: panel, secrets: secrets),
                 secrets: secrets
@@ -1989,7 +2126,7 @@ public final class CFMonitorAdapter: PanelAdapter, @unchecked Sendable {
             if let refreshed {
                 try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
             }
-            (data, _) = try await http.request(
+            (data, response) = try await http.request(
                 url: serversURL,
                 headers: Self.authHeaders(panel: panel, secrets: refreshed),
                 secrets: refreshed
@@ -2006,7 +2143,8 @@ public final class CFMonitorAdapter: PanelAdapter, @unchecked Sendable {
             rawList = []
         }
 
-        return rawList.map { Self.mapCFNode($0, panel: panel) }
+        let serverNow = AdapterParseHelpers.parseHTTPDate(response.value(forHTTPHeaderField: "Date")) ?? Date()
+        return rawList.map { Self.mapCFNode($0, panel: panel, now: serverNow) }
     }
 
     public func fetchNodeHistory(
@@ -2342,7 +2480,8 @@ public final class JijianAdapter: PanelAdapter, @unchecked Sendable {
             url: loginURL,
             method: "POST",
             headers: ["Authorization": ""],
-            body: body
+            body: body,
+            secrets: secrets?.cloudflareOnly
         )
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let ok = json["ok"] as? Bool, !ok {
@@ -2554,14 +2693,24 @@ public final class JijianAdapter: PanelAdapter, @unchecked Sendable {
                 }
             } catch let err as PanelAdapterError {
                 switch err {
+                case .cloudflareChallenge(let challengeURL, let msg):
+                    onStateChange(.cloudflareChallenge(challengeURL, msg))
+                    return
                 case .sessionExpired(let msg), .authenticationRequired(let msg):
                     if !didAttemptReauth && Self.emergencyPassword(from: activeSecrets) != nil {
                         didAttemptReauth = true
                         onStateChange(.reconnecting)
-                        if let refreshed = try? await authenticate(secrets: activeSecrets) {
-                            activeSecrets = refreshed
-                            try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
-                            continue
+                        do {
+                            if let refreshed = try await authenticate(secrets: activeSecrets) {
+                                activeSecrets = refreshed
+                                try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
+                                continue
+                            }
+                        } catch PanelAdapterError.cloudflareChallenge(let challengeURL, let cfMsg) {
+                            onStateChange(.cloudflareChallenge(challengeURL, cfMsg))
+                            return
+                        } catch {
+                            // Fall through to .expired(msg)
                         }
                     }
                     onStateChange(.expired(msg))
