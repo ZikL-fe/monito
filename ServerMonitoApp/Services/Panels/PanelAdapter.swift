@@ -131,7 +131,7 @@ public extension PanelAdapter {
             } catch let err as PanelAdapterError {
                 switch err {
                 case .sessionExpired(let msg), .authenticationRequired(let msg):
-                    if !didAttemptReauth && (panel.authMode == .credentials || panel.authMode == .apiKey) {
+                    if !didAttemptReauth && (panel.authMode == .credentials || panel.authMode == .apiKey || panel.authMode == .githubOrEmergency) {
                         didAttemptReauth = true
                         onStateChange(.reconnecting)
                         if let refreshed = try? await authenticate(secrets: activeSecrets) {
@@ -534,10 +534,14 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.assumesHTTP3Capable = false
 
-        func setHeader(_ key: String, _ value: String) {
+        func removeHeader(_ key: String) {
             if let existingKey = req.allHTTPHeaderFields?.keys.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {
                 req.setValue(nil, forHTTPHeaderField: existingKey)
             }
+        }
+
+        func setHeader(_ key: String, _ value: String) {
+            removeHeader(key)
             req.setValue(value, forHTTPHeaderField: key)
         }
 
@@ -591,7 +595,11 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
             setHeader(k, v)
         }
         for (k, v) in headers where !k.isEmpty {
-            setHeader(k, v)
+            if v.isEmpty {
+                removeHeader(k)
+            } else {
+                setHeader(k, v)
+            }
         }
 
         return req
@@ -609,6 +617,22 @@ final class PanelHTTPClient: NSObject, URLSessionDelegate, URLSessionTaskDelegat
             return "\(scheme)://\(host):\(port)"
         }
         return "\(scheme)://\(host)"
+    }
+
+    func cookieValue(named name: String, for url: URL) -> String? {
+        cookieStorage.cookies(for: url)?
+            .first(where: { $0.name == name })?
+            .value
+    }
+
+    func extractCookie(named name: String, from response: HTTPURLResponse, for url: URL) -> String? {
+        if let headerFields = response.allHeaderFields as? [String: String] {
+            let parsed = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: response.url ?? url)
+            if let match = parsed.first(where: { $0.name == name }), !match.value.isEmpty {
+                return match.value
+            }
+        }
+        return cookieValue(named: name, for: url)
     }
 
     // MARK: - HTTP & WebSocket Execution

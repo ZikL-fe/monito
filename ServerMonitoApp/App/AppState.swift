@@ -127,6 +127,7 @@ public final class AppState: ObservableObject {
         let baseURL: String
         let authMode: AuthMode
         let username: String
+        let veid: String
         let allowInsecureTLS: Bool
         let tempShareToken: String
         let customHeaders: [CustomHTTPHeader]
@@ -196,6 +197,7 @@ public final class AppState: ObservableObject {
             baseURL: panel.baseURL,
             authMode: panel.authMode,
             username: panel.username,
+            veid: panel.veid,
             allowInsecureTLS: panel.allowInsecureTLS,
             tempShareToken: panel.tempShareToken,
             customHeaders: panel.customHeaders,
@@ -882,11 +884,26 @@ public final class AppState: ObservableObject {
         }
     }
 
+    private func needsInitialAuthentication(for panel: PanelConfig, secrets: PanelSecrets?) -> Bool {
+        guard panel.authMode == .credentials || panel.authMode == .githubOrEmergency else {
+            return false
+        }
+        if !(secrets?.sessionCookie ?? "").isEmpty {
+            return false
+        }
+        switch panel.type {
+        case .nezhaV1, .beszel, .cfMonitor:
+            return (secrets?.apiKey ?? "").isEmpty
+        default:
+            return true
+        }
+    }
+
     public func refreshPanel(_ panel: PanelConfig) async {
         let panelAdapter = adapter(for: panel)
         var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
         do {
-            if panel.authMode == .credentials, (secrets?.sessionCookie ?? "").isEmpty {
+            if needsInitialAuthentication(for: panel, secrets: secrets) {
                 if let refreshed = try? await panelAdapter.authenticate(secrets: secrets) {
                     secrets = refreshed
                     try? await KeychainStore.shared.saveSecrets(refreshed, for: panel.id)
@@ -918,8 +935,8 @@ public final class AppState: ObservableObject {
         let task = Task { [weak self] in
             guard let self else { return }
             var secrets = await KeychainStore.shared.loadSecrets(for: panel.id)
-            // Skip redundant login when sessionCookie is already present (401/403 recovery re-authenticates on demand)
-            let needsInitialAuth = panel.authMode == .credentials && (secrets?.sessionCookie ?? "").isEmpty
+            // Skip redundant login when sessionCookie or JWT apiKey is already present (401/403 recovery re-authenticates on demand)
+            let needsInitialAuth = needsInitialAuthentication(for: panel, secrets: secrets)
             if needsInitialAuth {
                 do {
                     if let refreshed = try await panelAdapter.authenticate(secrets: secrets) {

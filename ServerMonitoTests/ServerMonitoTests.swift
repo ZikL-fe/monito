@@ -1253,6 +1253,417 @@ final class ServerMonitoTests: XCTestCase {
         )
         XCTAssertTrue(AppState.isHistorySnapshotFresh(freshSnapshot))
     }
+
+    func testNezhaV1AndV0NodeMappingAndTerminalFraming() {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let v1Panel = PanelConfig(name: "NezhaV1", type: .nezhaV1, baseURL: "https://nz1.example.com", authMode: .credentials)
+        let v1Item: [String: Any] = [
+            "id": 7,
+            "name": "HK-Node",
+            "display_index": 12,
+            "hide_for_guest": false,
+            "last_active": "2025-10-09T08:53:10Z",
+            "public_note": "{\"billingDataMod\":{\"amount\":\"5\"}}",
+            "note": "Admin note",
+            "geoip": [
+                "country_code": "hk",
+                "ip": [
+                    "ipv4_addr": "1.2.3.4",
+                    "ipv6_addr": "2001:db8::1"
+                ]
+            ],
+            "host": [
+                "platform": "Debian",
+                "platform_version": "12",
+                "cpu": ["Intel Xeon 4 Virtual Core"],
+                "mem_total": 4_294_967_296,
+                "swap_total": 1_073_741_824,
+                "disk_total": 42_949_672_960,
+                "arch": "amd64",
+                "kernel_version": "6.1.0",
+                "virtualization": "kvm",
+                "version": "1.5.0"
+            ],
+            "state": [
+                "cpu": 22.5,
+                "mem_used": 1_073_741_824,
+                "swap_used": 134_217_728,
+                "disk_used": 10_737_418_240,
+                "net_in_speed": 1024,
+                "net_out_speed": 2048,
+                "net_in_transfer": 5000,
+                "net_out_transfer": 6000,
+                "load_1": 0.4,
+                "load_5": 0.3,
+                "load_15": 0.2,
+                "tcp_conn_count": 30,
+                "udp_conn_count": 5,
+                "process_count": 110,
+                "uptime": 86400,
+                "gpu": [33.0],
+                "temperatures": [["Name": "coretemp", "Temperature": 45.5]]
+            ]
+        ]
+
+        let v1Node = NezhaAdapter.mapNezhaV1Node(v1Item, panel: v1Panel, groupMap: ["7": "Prod"], now: now)
+        XCTAssertTrue(v1Node.isOnline)
+        XCTAssertEqual(v1Node.region, "HK")
+        XCTAssertEqual(v1Node.group, "Prod")
+        XCTAssertEqual(v1Node.weight, -12)
+        XCTAssertEqual(v1Node.cpuCores, 4)
+        XCTAssertEqual(v1Node.ipv4, "1.2.3.4")
+        XCTAssertEqual(v1Node.ipv6, "2001:db8::1")
+        XCTAssertEqual(v1Node.metrics.temperatureCelsius, 45.5)
+        XCTAssertEqual(v1Node.metrics.gpuAveragePercent, 33.0)
+        XCTAssertEqual(v1Node.billing.adminRemark, "Admin note")
+        XCTAssertTrue(v1Node.capabilities.supportsTerminal)
+        XCTAssertTrue(v1Node.capabilities.supportsConfigEdit)
+        XCTAssertFalse(v1Node.capabilities.supportsFiles)
+        XCTAssertFalse(v1Node.capabilities.supportsDocker)
+
+        let staleItem: [String: Any] = ["id": 8, "name": "Offline", "last_active": "2025-10-09T08:50:00Z", "state": ["uptime": 99999]]
+        let staleNode = NezhaAdapter.mapNezhaV1Node(staleItem, panel: v1Panel, groupMap: [:], now: now)
+        XCTAssertFalse(staleNode.isOnline)
+
+        // Binary terminal framing verification
+        let inputFrame = WebSocketRawTerminalSession.encodeNezhaV1Input(Data("ls\n".utf8))
+        XCTAssertEqual(inputFrame.first, 0x00)
+        XCTAssertEqual(String(data: inputFrame.dropFirst(), encoding: .utf8), "ls\n")
+        let resizeFrame = WebSocketRawTerminalSession.encodeNezhaV1Resize(cols: 120, rows: 40)
+        XCTAssertEqual(resizeFrame.first, 0x01)
+        XCTAssertEqual(String(data: resizeFrame.dropFirst(), encoding: .utf8), #"{"Cols":120,"Rows":40}"#)
+
+        // Nezha V0 PascalCase + status key
+        let v0Panel = PanelConfig(name: "NezhaV0", type: .nezhaV0, baseURL: "https://nz0.example.com", authMode: .apiKey)
+        let v0Item: [String: Any] = [
+            "id": 3,
+            "name": "JP-V0",
+            "last_active": Int64(now.timeIntervalSince1970 - 10),
+            "ipv4": "8.8.8.8",
+            "ipv6": "2001:db8::2",
+            "host": [
+                "Platform": "Ubuntu",
+                "PlatformVersion": "22.04",
+                "CPU": ["AMD EPYC 2 Physical Core"],
+                "MemTotal": 2_147_483_648,
+                "DiskTotal": 21_474_836_480,
+                "CountryCode": "jp",
+                "Arch": "x86_64"
+            ],
+            "status": [
+                "CPU": 15.2,
+                "MemUsed": 1_073_741_824,
+                "DiskUsed": 5_368_709_120,
+                "NetInSpeed": 512,
+                "NetOutSpeed": 1024,
+                "Uptime": 3600
+            ]
+        ]
+        let v0Node = NezhaAdapter.mapNezhaV0Node(v0Item, panel: v0Panel, now: now)
+        XCTAssertTrue(v0Node.isOnline)
+        XCTAssertEqual(v0Node.region, "JP")
+        XCTAssertEqual(v0Node.cpuCores, 2)
+        XCTAssertEqual(v0Node.metrics.cpuPercent, 15.2)
+        XCTAssertEqual(v0Node.metrics.ramUsedBytes, 1_073_741_824)
+        XCTAssertEqual(v0Node.ipv4, "8.8.8.8")
+        XCTAssertFalse(v0Node.capabilities.supportsTerminal)
+        XCTAssertFalse(v0Node.capabilities.supportsPingTasks)
+    }
+
+    func testNodeGetTokenAndRPCResponseParsing() {
+        let credPanel = PanelConfig(name: "NG", type: .nodeGet, baseURL: "https://ng.example.com", authMode: .credentials, username: "alice")
+        let credSecrets = PanelSecrets(password: "s3cr3t")
+        XCTAssertEqual(NodeGetAdapter.buildToken(panel: credPanel, secrets: credSecrets), "alice|s3cr3t")
+
+        let keyPanel = PanelConfig(name: "NG", type: .nodeGet, baseURL: "https://ng.example.com", authMode: .apiKey)
+        let keySecrets = PanelSecrets(apiKey: "k1:sec1")
+        XCTAssertEqual(NodeGetAdapter.buildToken(panel: keyPanel, secrets: keySecrets), "k1:sec1")
+
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let rpcResult: [String: Any] = [
+            "uuid-1": [
+                "name": "SG-Node",
+                "online": true,
+                "static": [
+                    "os": "Debian",
+                    "cores": 4,
+                    "mem_total": 4_000_000_000,
+                    "disk_total": 40_000_000_000,
+                    "ipv4": "9.9.9.9",
+                    "country": "sg"
+                ],
+                "dynamic": [
+                    "cpu": 41.5,
+                    "mem_used": 2_000_000_000,
+                    "disk_used": 10_000_000_000,
+                    "net_in": 3000,
+                    "net_out": 4000,
+                    "load": [0.5, 0.4, 0.3],
+                    "uptime": 7200,
+                    "timestamp": Int64(now.timeIntervalSince1970)
+                ]
+            ]
+        ]
+        let nodes = NodeGetAdapter.parseNodesResponse(rpcResult, panel: keyPanel, now: now)
+        XCTAssertEqual(nodes.count, 1)
+        XCTAssertEqual(nodes[0].remoteID, "uuid-1")
+        XCTAssertEqual(nodes[0].region, "SG")
+        XCTAssertTrue(nodes[0].isOnline)
+        XCTAssertEqual(nodes[0].metrics.cpuPercent, 41.5)
+        XCTAssertEqual(nodes[0].metrics.load1, 0.5)
+        XCTAssertTrue(nodes[0].capabilities.supportsTerminal)
+        XCTAssertFalse(nodes[0].capabilities.supportsFiles)
+    }
+
+    func testDStatusMergeServersAndAllNodeStatus() {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let panel = PanelConfig(name: "DS", type: .dstatus, baseURL: "https://ds.example.com", authMode: .guest)
+        let serversJSON: [String: Any] = [
+            "success": true,
+            "data": [
+                ["sid": "s1", "name": "Tokyo-1", "country": "jp", "group": "JP", "ip": "10.0.0.1"],
+                ["sid": "s2", "name": "Offline-2", "country": "us", "group": "US"]
+            ]
+        ]
+        let statusJSON: [String: Any] = [
+            "success": true,
+            "order": ["s2", "s1"],
+            "data": [
+                "s1": [
+                    "sampleUpdatedAt": Int64(now.timeIntervalSince1970 * 1000) - 5_000,
+                    "stat": [
+                        "cpu": ["multi": 0.425, "cores": 2],
+                        "mem": [
+                            "virtual": ["used": 1_000_000_000, "total": 2_000_000_000],
+                            "swap": ["used": 100_000_000, "total": 500_000_000]
+                        ],
+                        "disk": ["used": 10_000_000_000, "total": 50_000_000_000],
+                        "net": [
+                            "delta": ["in": 12000, "out": 24000],
+                            "total": ["in": 1_000_000, "out": 2_000_000]
+                        ],
+                        "load": [0.11, 0.22, 0.33],
+                        "uptime": 12345
+                    ]
+                ],
+                "s2": [
+                    "sampleUpdatedAt": Int64(now.timeIntervalSince1970 * 1000) - 300_000
+                ]
+            ]
+        ]
+
+        let nodes = DStatusAdapter.mergeServersAndStatus(serversJSON: serversJSON, statusJSON: statusJSON, panel: panel, now: now)
+        XCTAssertEqual(nodes.count, 2)
+        let s1 = nodes.first(where: { $0.remoteID == "s1" })!
+        let s2 = nodes.first(where: { $0.remoteID == "s2" })!
+        XCTAssertTrue(s1.isOnline)
+        XCTAssertFalse(s2.isOnline)
+        XCTAssertEqual(s1.weight, 1)
+        XCTAssertEqual(s2.weight, 0)
+        XCTAssertEqual(s1.metrics.cpuPercent, 42.5, accuracy: 0.01)
+        XCTAssertEqual(s1.metrics.ramUsedBytes, 1_000_000_000)
+        XCTAssertEqual(s1.metrics.netUpBps, 24000)
+        XCTAssertFalse(s1.capabilities.supportsTerminal)
+        XCTAssertFalse(s1.capabilities.supportsPingTasks)
+    }
+
+    func testBeszelSystemAndDetailsMapping() {
+        let panel = PanelConfig(name: "Beszel", type: .beszel, baseURL: "https://bz.example.com", authMode: .credentials)
+        let systemItem: [String: Any] = [
+            "id": "sys1",
+            "name": "HomeLab",
+            "host": "192.168.1.50",
+            "status": "up",
+            "info": [
+                "cpu": 18.5,
+                "mp": 50.0,
+                "dp": 25.0,
+                "t": 8,
+                "dt": 54.0,
+                "bb": 250_000,
+                "la": [0.35, 0.40, 0.45],
+                "os": 1,
+                "u": 7200,
+                "m": "DeprecatedCPUName"
+            ]
+        ]
+        let detailsItem: [String: Any] = [
+            "system": "sys1",
+            "memory": 17_179_869_184,
+            "disk": 500_000_000_000,
+            "cores": 8,
+            "cpuModel": "Apple M2",
+            "osName": "macOS 15.1",
+            "kernel": "24.1.0",
+            "arch": "arm64"
+        ]
+
+        let node = BeszelAdapter.mapSystem(systemItem, details: detailsItem, panel: panel)
+        XCTAssertTrue(node.isOnline)
+        XCTAssertEqual(node.os, "macOS 15.1")
+        XCTAssertEqual(node.osKind, .macos)
+        XCTAssertEqual(node.cpuName, "Apple M2")
+        XCTAssertEqual(node.cpuCores, 8)
+        XCTAssertEqual(node.metrics.temperatureCelsius, 54.0)
+        XCTAssertEqual(node.metrics.ramTotalBytes, 17_179_869_184)
+        XCTAssertEqual(node.metrics.ramUsedBytes, 8_589_934_592)
+        XCTAssertEqual(node.metrics.diskTotalBytes, 500_000_000_000)
+        XCTAssertEqual(node.metrics.load1, 0.35)
+        XCTAssertEqual(node.metrics.netDownBps, 250_000)
+        XCTAssertEqual(node.metrics.netUpBps, 0)
+        XCTAssertFalse(node.capabilities.supportsPingTasks)
+    }
+
+    func testBandwagonKVMAndOpenVZMapping() {
+        let panel = PanelConfig(name: "BWH", type: .bandwagon, baseURL: "", authMode: .apiKey, veid: "123456")
+        let kvmJSON: [String: Any] = [
+            "vm_type": "kvm",
+            "hostname": "bwh-cn2gia",
+            "ve_status": "Running",
+            "node_datacenter": "USCA_6",
+            "node_location": "Los Angeles, US (CN2 GIA)",
+            "plan": "SPECIAL 20G KVM PROMO V5",
+            "plan_ram": 1_073_741_824,
+            "mem_available_kb": 524_288,
+            "swap_total_kb": 262_144,
+            "swap_available_kb": 131_072,
+            "plan_disk": 21_474_836_480,
+            "ve_used_disk_space_b": 4_000_000_000,
+            "plan_monthly_data": 1_000_000_000_000,
+            "data_counter": 200_000_000_000,
+            "monthly_data_multiplier": 3,
+            "data_next_reset": 1_762_000_000,
+            "load_average": "0.12, 0.08, 0.05",
+            "ip_addresses": ["23.252.1.2", "2607:f8b0::1"]
+        ]
+
+        let node = BandwagonAdapter.mapKiwiVMNode(kvmJSON, panel: panel)
+        XCTAssertTrue(node.isOnline)
+        XCTAssertEqual(node.region, "US")
+        XCTAssertEqual(node.metrics.ramTotalBytes, 1_073_741_824)
+        XCTAssertEqual(node.metrics.ramUsedBytes, 1_073_741_824 - 524_288 * 1024)
+        XCTAssertEqual(node.metrics.swapTotalBytes, 262_144 * 1024)
+        XCTAssertEqual(node.metrics.swapUsedBytes, 131_072 * 1024)
+        XCTAssertEqual(node.metrics.load1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(node.metrics.load5, 0.08, accuracy: 0.001)
+        XCTAssertEqual(node.metrics.load15, 0.05, accuracy: 0.001)
+        XCTAssertEqual(node.billing.trafficLimitBytes, 3_000_000_000_000)
+        XCTAssertEqual(node.metrics.totalUpBytes + node.metrics.totalDownBytes, 600_000_000_000)
+        XCTAssertNotNil(node.billing.expiredAt)
+        XCTAssertEqual(node.ipv4, "23.252.1.2")
+        XCTAssertEqual(node.ipv6, "2607:f8b0::1")
+        XCTAssertFalse(node.capabilities.supportsPowerControl)
+    }
+
+    func testCFMonitorMBConversionAndFields() {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let panel = PanelConfig(name: "CF", type: .cfMonitor, baseURL: "https://cf.workers.dev", authMode: .apiKey)
+        let appHeaders = CFMonitorAdapter.authHeaders(panel: panel, secrets: PanelSecrets(apiKey: "my-app-pass"))
+        XCTAssertEqual(appHeaders["X-App-Password"], "my-app-pass")
+        XCTAssertEqual(appHeaders["Authorization"], "")
+
+        let jwtHeaders = CFMonitorAdapter.authHeaders(panel: panel, secrets: PanelSecrets(apiKey: "eyJhbGciOiJIUzI1NiJ9.abc.def"))
+        XCTAssertEqual(jwtHeaders["Authorization"], "Bearer eyJhbGciOiJIUzI1NiJ9.abc.def")
+
+        let cfItem: [String: Any] = [
+            "id": "cf-1",
+            "name": "Workers-Node",
+            "region": "jp",
+            "server_group": "Edge",
+            "sort_order": 2,
+            "cpu_info": "EPYC 7763",
+            "cpu_cores": 2,
+            "ip_v4": "1.1.1.1",
+            "ip_v6": "2606:4700::1",
+            "last_updated": Int64(now.timeIntervalSince1970 * 1000) - 30_000,
+            "boot_time": Int64(now.timeIntervalSince1970 * 1000) - 86_400_000,
+            "cpu": 19.5,
+            "ram_used": 512,
+            "ram_total": 2048,
+            "swap_used": 64,
+            "swap_total": 1024,
+            "disk_used": 10240,
+            "disk_total": 40960,
+            "net_in_speed": 10000,
+            "net_out_speed": 20000,
+            "net_rx": 1_000_000,
+            "net_tx": 2_000_000,
+            "load_avg": "0.10 0.20 0.30",
+            "tcp_conn": 40,
+            "udp_conn": 6,
+            "processes": 90,
+            "ping_ct": 45.2,
+            "loss_ct": 0.5
+        ]
+
+        let node = CFMonitorAdapter.mapCFNode(cfItem, panel: panel, now: now)
+        XCTAssertTrue(node.isOnline)
+        XCTAssertEqual(node.group, "Edge")
+        XCTAssertEqual(node.weight, 2)
+        XCTAssertEqual(node.metrics.ramTotalBytes, 2048 * 1_048_576)
+        XCTAssertEqual(node.metrics.diskTotalBytes, 40960 * 1_048_576)
+        XCTAssertEqual(node.metrics.uptimeSeconds, 86_400)
+        XCTAssertEqual(node.metrics.load15, 0.30, accuracy: 0.001)
+        XCTAssertEqual(node.pingTasks.count, 1)
+        XCTAssertEqual(node.metrics.latencyMs, 45)
+        XCTAssertTrue(node.capabilities.supportsConfigEdit)
+        XCTAssertTrue(node.capabilities.supportsPingTasks)
+    }
+
+    func testJijianNestedMetricsAndMetadataMapping() {
+        let panel = PanelConfig(name: "Jijian", type: .jijian, baseURL: "https://jj.example.com", authMode: .githubOrEmergency)
+        XCTAssertEqual(JijianAdapter.emergencyPassword(from: PanelSecrets(apiKey: "legacy-pass")), "legacy-pass")
+        XCTAssertEqual(JijianAdapter.emergencyPassword(from: PanelSecrets(password: "pw-123", apiKey: "legacy")), "pw-123")
+
+        let item: [String: Any] = [
+            "id": 42,
+            "name": "HK-Mini",
+            "country": "hk",
+            "group": "Mini",
+            "sort": 5,
+            "online": true,
+            "public": false,
+            "os": "Alpine Linux",
+            "kernel": "6.6.0",
+            "virt": "kvm",
+            "agent_version": "0.9.2",
+            "mem_total": 1_073_741_824,
+            "swap_total": 536_870_912,
+            "disk_total": 10_737_418_240,
+            "total_rx": 111_000,
+            "total_tx": 222_000,
+            "ipv4": "45.1.2.3",
+            "ipv6": "2400::1",
+            "metrics": [
+                "cpu": 11.2,
+                "mem_used": 268_435_456,
+                "swap_used": 67_108_864,
+                "disk_used": 2_147_483_648,
+                "net_rx": 4096,
+                "net_tx": 8192,
+                "load": [0.15, 0.25, 0.35],
+                "tcp": 18,
+                "udp": 2,
+                "procs": 55,
+                "uptime": 43200
+            ]
+        ]
+
+        let node = JijianAdapter.mapJijianNode(item, panel: panel)
+        XCTAssertTrue(node.isOnline)
+        XCTAssertTrue(node.isHidden)
+        XCTAssertEqual(node.region, "HK")
+        XCTAssertEqual(node.weight, 5)
+        XCTAssertEqual(node.kernelVersion, "6.6.0")
+        XCTAssertEqual(node.virtualization, "kvm")
+        XCTAssertEqual(node.version, "0.9.2")
+        XCTAssertEqual(node.metrics.cpuPercent, 11.2, accuracy: 0.01)
+        XCTAssertEqual(node.metrics.ramUsedBytes, 268_435_456)
+        XCTAssertEqual(node.metrics.load5, 0.25, accuracy: 0.001)
+        XCTAssertEqual(node.metrics.tcpConnections, 18)
+        XCTAssertEqual(node.metrics.uptimeSeconds, 43200)
+        XCTAssertTrue(node.capabilities.supportsConfigEdit)
+    }
 }
 
 private final class MockRecoveryAdapter: PanelAdapter, @unchecked Sendable {

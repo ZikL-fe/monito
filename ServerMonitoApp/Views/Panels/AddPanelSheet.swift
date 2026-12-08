@@ -77,7 +77,7 @@ struct AddPanelSheet: View {
 
                 if selectedType == .dstatus {
                     Section("DStatus 接入指引") {
-                        Text("请输入 DStatus 面板地址及 API Key。支持节点实时数据、文件网关与 SSH 终端集成。")
+                        Text("支持 DStatus 公开面板与登录态实时节点监控（/api/servers 与 /api/allnode_status）。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -128,6 +128,12 @@ struct AddPanelSheet: View {
                 }
             }
             .onAppear { loadExisting() }
+            .onChange(of: selectedType) { _, newType in
+                let modes = supportedAuthModes(for: newType)
+                if !modes.contains(authMode), let fallback = modes.first {
+                    authMode = fallback
+                }
+            }
         }
     }
 
@@ -137,19 +143,65 @@ struct AddPanelSheet: View {
         case .nezhaV1, .nezhaV0: return "https://nezha.example.com"
         case .cfMonitor: return "https://cf-monitor.workers.dev"
         case .beszel: return "https://beszel.example.com"
+        case .bandwagon: return "留空默认 https://api.64clouds.com"
         default: return "https://panel.example.com"
+        }
+    }
+
+    private func supportedAuthModes(for type: PanelType) -> [AuthMode] {
+        switch type {
+        case .nezhaV0:
+            return [.guest, .apiKey]
+        case .jijian:
+            return [.guest, .githubOrEmergency]
+        case .dstatus:
+            return [.guest, .credentials, .apiKey]
+        case .komari, .nezhaV1, .nodeGet, .beszel, .cfMonitor:
+            return [.guest, .credentials, .apiKey]
+        case .bandwagon:
+            return [.apiKey]
+        case .ssh:
+            return [.credentials, .privateKey]
+        case .demo:
+            return [.guest]
+        }
+    }
+
+    private func authModeLabel(_ mode: AuthMode) -> String {
+        switch mode {
+        case .guest:
+            return "公开访客（只读监控）"
+        case .credentials:
+            return "账号密码登录"
+        case .apiKey:
+            return "API Key / Token"
+        case .githubOrEmergency:
+            return "应急密码"
+        case .privateKey:
+            return "SSH 私钥"
+        }
+    }
+
+    private var apiKeyFieldPlaceholder: String {
+        switch selectedType {
+        case .komari:
+            return "Komari API Key (Bearer)"
+        case .nezhaV0:
+            return "Nezha V0 API Token"
+        case .cfMonitor:
+            return "App 访问口令 (X-App-Password) 或管理员 JWT"
+        default:
+            return "API Token / Key"
         }
     }
 
     @ViewBuilder
     private var panelAuthSection: some View {
+        let modes = supportedAuthModes(for: selectedType)
         Section("认证方式") {
             Picker("认证模式", selection: $authMode) {
-                Text("公开访客（只读监控）").tag(AuthMode.guest)
-                Text("账号密码登录（支持终端/文件/编辑）").tag(AuthMode.credentials)
-                Text("API Key / Token").tag(AuthMode.apiKey)
-                if selectedType == .jijian {
-                    Text("GitHub / 应急密码").tag(AuthMode.githubOrEmergency)
+                ForEach(modes) { mode in
+                    Text(authModeLabel(mode)).tag(mode)
                 }
             }
 
@@ -162,8 +214,10 @@ struct AddPanelSheet: View {
                     TextField("2FA 验证码（若未开启可留空）", text: $twoFactorCode)
                         .keyboardType(.numberPad)
                 }
-            } else if authMode == .apiKey || authMode == .githubOrEmergency {
-                SecureField(selectedType == .komari ? "Komari API Key (Bearer)" : "API Token / 应急密码", text: $apiKey)
+            } else if authMode == .githubOrEmergency {
+                SecureField("应急密码", text: $password)
+            } else if authMode == .apiKey {
+                SecureField(apiKeyFieldPlaceholder, text: $apiKey)
             } else if selectedType == .komari {
                 TextField("私有站点临时分享 Token (可选 temp_key)", text: $tempShareToken)
                     .textInputAutocapitalization(.never)
@@ -242,12 +296,22 @@ struct AddPanelSheet: View {
             region: sshRegion.isEmpty ? "US" : sshRegion
         ) : nil
 
+        let resolvedAuthMode: AuthMode
+        if selectedType == .ssh {
+            resolvedAuthMode = sshUsePrivateKey ? .privateKey : .credentials
+        } else if selectedType == .bandwagon {
+            resolvedAuthMode = .apiKey
+        } else {
+            let allowed = supportedAuthModes(for: selectedType)
+            resolvedAuthMode = allowed.contains(authMode) ? authMode : (allowed.first ?? .guest)
+        }
+
         let panel = PanelConfig(
             id: editingPanel?.id ?? UUID(),
             name: finalName,
             type: selectedType,
             baseURL: baseURL,
-            authMode: selectedType == .ssh ? (sshUsePrivateKey ? .privateKey : .credentials) : authMode,
+            authMode: resolvedAuthMode,
             username: username,
             veid: veid,
             tempShareToken: tempShareToken,
